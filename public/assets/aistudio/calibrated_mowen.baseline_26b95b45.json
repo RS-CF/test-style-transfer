@@ -1,0 +1,65 @@
+{
+  "schemaVersion": "mowen-baseline-v1",
+  "name": "Colab真实语料校准基准",
+  "description": "由 Colab 对 corpus/ 下中文文学语料按墨纹 14 维同口径统计生成（22 文件 / 2140 样本块）",
+  "corpusSizeChars": 5528754,
+  "updatedAt": "2026-12-03T06:22:54.824359+00:00",
+  "metrics": {
+    "sentenceLenMean": {
+      "mean": 29.0642,
+      "std": 6.7239
+    },
+    "sentenceLenStd": {
+      "mean": 20.5186,
+      "std": 5.462
+    },
+    "clauseLenMean": {
+      "mean": 10.0062,
+      "std": 1.4632
+    },
+    "mattr": {
+      "mean": 0.763,
+      "std": 0.0334
+    },
+    "dialogueRatio": {
+      "mean": 0.3562,
+      "std": 0.2103
+    },
+    "monosyllabicWordRatio": {
+      "mean": 0.4393,
+      "std": 0.0396
+    },
+    "fourCharIdiomPer1k": {
+      "mean": 9.4185,
+      "std": 3.0716
+    },
+    "archaicWordPer1k": {
+      "mean": 3.6162,
+      "std": 1.6712
+    },
+    "dashPer1k": {
+      "mean": 3.1142,
+      "std": 3.1967
+    },
+    "ellipsisPer1k": {
+      "mean": 1.5574,
+      "std": 2.7832
+    },
+    "exclamationPer1k": {
+      "mean": 3.2873,
+      "std": 2.8614
+    },
+    "questionPer1k": {
+      "mean": 3.9516,
+      "std": 2.5989
+    },
+    "dePer1k": {
+      "mean": 31.2145,
+      "std": 5.7827
+    },
+    "lePer1k": {
+      "mean": 15.2985,
+      "std": 3.9492
+    }
+  }
+}
