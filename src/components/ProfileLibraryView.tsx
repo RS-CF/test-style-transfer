@@ -237,26 +237,22 @@ export const ProfileLibraryView: React.FC<ProfileLibraryViewProps> = ({
   };
 
   return (
-    <div className="max-w-[1440px] mx-auto px-6 py-7 space-y-6">
-      {/* Header & Top Action Bar */}
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-6 border-b border-[#E7E5E4]">
-        <div>
-          <p className="text-xs font-medium tracking-wider text-[#78716C] mb-1.5">
-            工作区三 · 本地持久化资产与双文风对比 · 默认基准：{activeBaselineName}
-          </p>
-          <h1 className="text-2xl font-serif font-semibold text-[#1C1917] tracking-tight">
+    <div className="max-w-[1440px] mx-auto px-6 py-6 space-y-5">
+      {/* Compact Editorial Header & Top Action Bar */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-5 border-b border-[#E6E2DC]">
+        <div className="flex flex-wrap items-baseline gap-3">
+          <h1 className="text-xl font-serif font-semibold text-[#1C1917] tracking-tight">
             文风资产库
           </h1>
+          <p className="text-xs text-[#78716C] tabular-figure">
+            管理已定型的标准文风（共 {profiles.length} 份），支持双文风雷达对比与本地 JSON 导入导出
+          </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="text-xs text-[#78716C] tabular-figure">
-            已保存 {profiles.length} 份资产
-          </span>
-
+        <div className="flex flex-wrap items-center gap-2.5">
           {validSelectedIds.length === 1 && (
             <span className="text-xs text-[#57534E]">
-              再勾选 1 份资产即可开启双文风叠加对比
+              再勾选 1 份资产即可对比
             </span>
           )}
 
@@ -265,10 +261,10 @@ export const ProfileLibraryView: React.FC<ProfileLibraryViewProps> = ({
               <button
                 type="button"
                 onClick={() => setIsComparing((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#1E3A5F] hover:bg-[#162C49] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#1E3A5F] hover:bg-[#162C49] rounded-md transition-colors cursor-pointer whitespace-nowrap"
               >
                 <GitCompare className="w-3.5 h-3.5" />
-                {isComparing ? '收起双文风对比面板' : '对比已选的 2 个文风'}
+                {isComparing ? '收起双文风对比' : '对比已选 2 份'}
               </button>
               <button
                 type="button"
@@ -293,28 +289,17 @@ export const ProfileLibraryView: React.FC<ProfileLibraryViewProps> = ({
                   text: `已按当前默认基准「${activeBaselineName}」重算全部 ${count} 份文风资产的 14 维 Z-score（免消耗模型额度）。`,
                 });
               }}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                 outOfSyncCount > 0
                   ? 'text-white bg-[#1E3A5F] hover:bg-[#162C49]'
-                  : 'text-[#44403C] bg-white hover:bg-[#FAF8F5] border border-[#E7E5E4]'
+                  : 'text-[#44403C] bg-white hover:bg-[#F8F6F2] border border-[#E6E2DC]'
               }`}
               title="直接基于每份资产的原始统计量，按当前默认基准重算 14 维 Z-score"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               {outOfSyncCount > 0
-                ? `按新基准更新全部资产 (${outOfSyncCount} 待同步)`
-                : '按当前基准重算全部 Z-score'}
-            </button>
-          )}
-
-          {onOpenBaselineModal && (
-            <button
-              type="button"
-              onClick={onOpenBaselineModal}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1E3A5F] bg-white hover:bg-[#FAF8F5] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <Database className="w-3.5 h-3.5" />
-              默认基准设置
+                ? `同步基准 (${outOfSyncCount} 待更新)`
+                : '按当前基准重算 Z-score'}
             </button>
           )}
 
@@ -328,10 +313,10 @@ export const ProfileLibraryView: React.FC<ProfileLibraryViewProps> = ({
           <button
             type="button"
             onClick={() => importInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] bg-white hover:bg-[#FAF8F5] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-white hover:bg-[#F8F6F2] border border-[#E6E2DC] rounded-md transition-colors cursor-pointer whitespace-nowrap"
           >
             <Upload className="w-3.5 h-3.5" />
-            导入本地 .json 资产包
+            导入 .json 资产
           </button>
         </div>
       </div>

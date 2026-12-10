@@ -10,7 +10,32 @@ export const RETIRED_MODELS = new Set([
   'gemini-1.5-flash',
 ]);
 
+export type ModelProvider = 'builtin' | 'external';
+
 export type ModelMode = 'fast' | 'pro' | 'custom';
+
+export type ExternalServiceType = 'openai_compatible' | 'server_env';
+
+export type OpenAiApiMode = 'chat_completions' | 'completions';
+
+export interface ExternalConnectionConfig {
+  id: string;
+  name: string;
+  serviceType: ExternalServiceType;
+  apiMode: OpenAiApiMode;
+  baseUrl: string;
+  apiKey: string;
+  modelId: string;
+  cachedModels: string[];
+  updatedAt: string;
+}
+
+export interface ExternalRequestConfig {
+  serviceType: ExternalServiceType;
+  apiMode: OpenAiApiMode;
+  baseUrl?: string;
+  apiKey?: string;
+}
 
 export interface ModelPreset {
   id: string;
@@ -38,11 +63,28 @@ export const MODEL_PRESETS: ModelPreset[] = [
 ];
 
 export interface ActiveModelSelection {
+  provider: ModelProvider;
   mode: ModelMode;
   modelId: string;
+  connectionId?: string;
+  connectionName?: string;
+  externalConfig?: ExternalRequestConfig;
+}
+
+export interface ProviderStatusResponse {
+  builtinGemini: {
+    configured: boolean;
+  };
+  external: {
+    configured: boolean;
+    baseUrlHost: string | null;
+    defaultModel: string | null;
+    configError?: string;
+  };
 }
 
 export const DEFAULT_MODEL_SELECTION: ActiveModelSelection = {
+  provider: 'builtin',
   mode: 'fast',
   modelId: FAST_MODEL,
 };

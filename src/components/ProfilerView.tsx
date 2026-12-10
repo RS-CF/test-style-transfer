@@ -14,6 +14,7 @@ import {
   Play,
   Plus,
   Save,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -69,6 +70,7 @@ interface ProfilerViewProps {
   onOpenBaselineModal?: () => void;
   onClearEditingProfile?: () => void;
   onSaveProfile: (profile: StyleProfile) => void;
+  onSaveAndOpenMixer?: (profile: StyleProfile) => void;
   onSetActiveAndGoStudio: (profile: StyleProfile) => void;
   onLocalProfilePreview?: (name: string) => void;
 }
@@ -155,6 +157,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
   onOpenBaselineModal,
   onClearEditingProfile,
   onSaveProfile,
+  onSaveAndOpenMixer,
   onSetActiveAndGoStudio,
   onLocalProfilePreview,
 }) => {
@@ -174,6 +177,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
 
   // Stage 2: Pipeline & Collaborative Editor state
   const [compiledProfile, setCompiledProfile] = useState<StyleProfile | null>(null);
+  const [resultTab, setResultTab] = useState<'rules' | 'metrics'>('metrics');
   const [isExtracting, setIsExtracting] = useState(false);
   const [progress, setProgress] = useState<PipelineProgressState | null>(null);
   const [extractError, setExtractError] = useState<string | null>(null);
@@ -210,6 +214,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
       sampledChunks: [],
     });
     setActiveSceneTab('all');
+    setResultTab('rules');
     setExtractError(null);
     setProgress(null);
     setSavedNotice(null);
@@ -377,6 +382,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
     });
     setLastAnalyzedText(targetText);
     setSelectedChunkIdx(0);
+    setResultTab('metrics');
     setExtractError(null);
     onLocalProfilePreview?.(effectiveName);
   };
@@ -421,6 +427,8 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
         authorHint: authorHint.trim() || undefined,
         rawText,
         sourceDocNames: docNames,
+        provider: modelSelection.provider,
+        externalConfig: modelSelection.externalConfig,
         useProModel: modelSelection.mode === 'pro',
         modelId: modelSelection.modelId,
         signal: controller.signal,
@@ -431,6 +439,7 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
 
       setCompiledProfile(profile);
       setActiveSceneTab('all');
+      setResultTab('rules');
       onLocalProfilePreview?.(profile.name);
     } catch (err) {
       const isAborted =
@@ -564,6 +573,13 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
     onSetActiveAndGoStudio(ready);
   };
 
+  const handleSaveAndOpenMixer = () => {
+    const ready = buildCleanedProfileForPersistence();
+    if (!ready) return;
+    setCompiledProfile(ready);
+    onSaveAndOpenMixer?.(ready);
+  };
+
   const topFunctionWords = useMemo(() => {
     if (!analysis) return [];
     const entries = Object.entries(analysis.metrics.functionWordFreq)
@@ -596,32 +612,26 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
   }, [compiledProfile, activeSceneTab]);
 
   return (
-    <div className="max-w-[1440px] mx-auto px-6 py-7">
-      {/* Editorial Section Header */}
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-6 border-b border-[#E7E5E4]">
-        <div>
-          <p className="text-xs font-medium tracking-wider text-[#78716C] mb-1.5">
-            工作区一 · 定量文体测绘与 Map-Reduce 质性提炼
-          </p>
-          <h1 className="text-2xl font-serif font-semibold text-[#1C1917] tracking-tight">
-            文风提炼工坊
+    <div className="max-w-[1440px] mx-auto px-6 py-6">
+      {/* Compact Editorial Section Header */}
+      <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2 pb-5 border-b border-[#E6E2DC]">
+        <div className="flex flex-wrap items-baseline gap-3">
+          <h1 className="text-xl font-serif font-semibold text-[#1C1917] tracking-tight">
+            文风提炼
           </h1>
+          <p className="text-xs text-[#78716C]">
+            导入样本文学语料，测算 14 维定量指纹并提炼可编辑的质性写作规则
+          </p>
         </div>
-        <div className="text-xs text-[#57534E] flex flex-wrap items-center gap-2.5">
-          <span>基准：{activeBaselineName}</span>
-          {onOpenBaselineModal && (
-            <button
-              type="button"
-              onClick={onOpenBaselineModal}
-              className="inline-flex items-center gap-1 text-[#1E3A5F] hover:underline cursor-pointer whitespace-nowrap font-medium"
-            >
-              <Database className="w-3.5 h-3.5" />
-              校准基准
-            </button>
-          )}
-          <span aria-hidden="true">·</span>
-          <span>当前合成模型：{modelSelection.modelId}</span>
-        </div>
+        {onOpenBaselineModal && (
+          <button
+            type="button"
+            onClick={onOpenBaselineModal}
+            className="text-xs text-[#78716C] hover:text-[#1E3A5F] transition-colors cursor-pointer whitespace-nowrap self-start sm:self-auto"
+          >
+            当前基准：{activeBaselineName}
+          </button>
+        )}
       </div>
 
       {/* Loaded-from-library banner */}
@@ -1035,29 +1045,66 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
             </div>
           ) : (
             <>
-              {/* Dashboard Summary Strip & 6 Key Metric Cards */}
-              <div className="bg-white border border-[#E7E5E4] rounded-lg p-6">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-[#F0EEEB]">
-                  <div>
-                    <h2 className="text-base font-serif font-semibold text-[#1C1917]">
-                      {analysis.profileName} · 量化文体指纹
-                    </h2>
-                    <div className="text-xs text-[#78716C] mt-1 flex flex-wrap items-center gap-2 tabular-figure">
-                      <span>有效字数 {analysis.metrics.totalChars.toLocaleString()}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>整句 {analysis.metrics.sentenceCount} 句</span>
-                      <span aria-hidden="true">·</span>
-                      <span>显著偏离项 {significantZCount} / 14</span>
-                      <span aria-hidden="true">·</span>
-                      <span>测算时间 {analysis.analyzedAt}</span>
-                    </div>
-                  </div>
+              {/* Compact Result View Switcher (keeps right column focused & readable) */}
+              <div className="bg-white border border-[#E6E2DC] rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-1 p-0.5 bg-[#F8F6F2] border border-[#E6E2DC] rounded-md">
+                  <button
+                    type="button"
+                    onClick={() => setResultTab('rules')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                      resultTab === 'rules'
+                        ? 'bg-white text-[#B42318] shadow-xs'
+                        : 'text-[#57534E] hover:text-[#1C1917]'
+                    }`}
+                  >
+                    质性规则与范例{compiledProfile ? ` (${compiledProfile.exemplars.length})` : ''}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setResultTab('metrics')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap tabular-figure ${
+                      resultTab === 'metrics'
+                        ? 'bg-white text-[#1E3A5F] shadow-xs'
+                        : 'text-[#57534E] hover:text-[#1C1917]'
+                    }`}
+                  >
+                    14 维定量指纹 ({significantZCount} 显著)
+                  </button>
+                </div>
+
+                <div className="text-xs text-[#78716C] flex flex-wrap items-center gap-2 tabular-figure">
+                  <span className="font-medium text-[#1C1917]">{analysis.profileName}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{analysis.metrics.totalChars.toLocaleString()} 字</span>
                   {isDirty && (
-                    <span className="text-xs font-medium text-[#9A3412] whitespace-nowrap">
-                      左侧文本已修改，可重新测算
-                    </span>
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-[#9A3412] font-medium">文本已修改，可重新测算</span>
+                    </>
                   )}
                 </div>
+              </div>
+
+              {resultTab === 'metrics' && (
+                <div className="space-y-6">
+                  {/* Dashboard Summary Strip & 6 Key Metric Cards */}
+                  <div className="bg-white border border-[#E6E2DC] rounded-lg p-6">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-[#F3EFE9]">
+                      <div>
+                        <h2 className="text-base font-serif font-semibold text-[#1C1917]">
+                          {analysis.profileName} · 量化文体指纹
+                        </h2>
+                        <div className="text-xs text-[#78716C] mt-1 flex flex-wrap items-center gap-2 tabular-figure">
+                          <span>有效字数 {analysis.metrics.totalChars.toLocaleString()}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>整句 {analysis.metrics.sentenceCount} 句</span>
+                          <span aria-hidden="true">·</span>
+                          <span>显著偏离项 {significantZCount} / 14</span>
+                          <span aria-hidden="true">·</span>
+                          <span>测算时间 {analysis.analyzedAt}</span>
+                        </div>
+                      </div>
+                    </div>
 
                 <div className="grid grid-cols-2 md:grid-cols-3 gap-x-6 gap-y-5 pt-5">
                   <MetricTile
@@ -1230,9 +1277,12 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
                   </div>
                 </div>
               )}
+                </div>
+              )}
 
               {/* STAGE 2: HUMAN-IN-THE-LOOP COLLABORATIVE EDITOR */}
-              {compiledProfile ? (
+              {resultTab === 'rules' &&
+                (compiledProfile ? (
                 <div className="space-y-6">
                   {/* 1. Qualitative Rules Editor */}
                   <div className="bg-white border border-[#E7E5E4] rounded-lg p-6 space-y-6">
@@ -1499,6 +1549,17 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
                         导出 .json 资产包
                       </button>
 
+                      {onSaveAndOpenMixer && (
+                        <button
+                          type="button"
+                          onClick={handleSaveAndOpenMixer}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1E3A5F] bg-[#1E3A5F]/5 hover:bg-[#1E3A5F]/10 border border-[#1E3A5F]/30 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                          保存并去调音台微调
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={handleSetTargetAndGoStudio}
@@ -1533,6 +1594,43 @@ export const ProfilerView: React.FC<ProfilerViewProps> = ({
                     </button>
                   </div>
                 )
+              ))}
+
+              {/* Compact Persistent Action Bar when viewing Metrics tab with a compiled profile */}
+              {resultTab === 'metrics' && compiledProfile && (
+                <div className="bg-white border border-[#E6E2DC] rounded-lg px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-xs text-[#57534E]">
+                    {savedNotice || '完整文风资产已就绪，可切换查看质性规则或直接保存流转。'}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSaveToLibrary}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-[#F8F6F2] hover:bg-[#F3EFE9] border border-[#E6E2DC] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      保存至资产库
+                    </button>
+                    {onSaveAndOpenMixer && (
+                      <button
+                        type="button"
+                        onClick={handleSaveAndOpenMixer}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1E3A5F] bg-[#1E3A5F]/5 hover:bg-[#1E3A5F]/10 border border-[#1E3A5F]/30 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                        去调音台微调
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleSetTargetAndGoStudio}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-[#B42318] hover:bg-[#912018] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      前往章节仿写
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
               )}
             </>
           )}

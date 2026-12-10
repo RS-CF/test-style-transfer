@@ -5,6 +5,8 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Columns2,
   Copy,
   Database,
@@ -15,11 +17,14 @@ import {
   FileSpreadsheet,
   FileText,
   Loader2,
+  MessageSquarePlus,
   Pencil,
   RefreshCw,
+  Send,
   ShieldAlert,
   Sparkles,
   Square,
+  Upload,
   Wand2,
 } from 'lucide-react';
 import type { ActiveModelSelection } from '../config/models';
@@ -36,9 +41,13 @@ import {
   type ExperimentRoundRecord,
 } from '../services/experimentService';
 import {
+  evaluateLocalAuditOnly,
   evaluateTransferQuality,
   generateStyledText,
   refineStyledText,
+  reviseWithHumanFeedback,
+  type LocalAuditSummary,
+  type LongTextMode,
 } from '../services/geminiPipeline';
 import type {
   CritiqueReport,
@@ -65,13 +74,34 @@ interface TransferStudioViewProps {
 }
 
 interface TransferRound {
-  roundIndex: number; // 0 = 初稿, 1 = 精修第1轮, 2 = 精修第2轮 ...
+  roundIndex: number; // 0 = 初稿, 1+ = 人工修正 / 自动精修轮次
   label: string;
   text: string;
   critique: CritiqueReport | null;
+  localAudit?: LocalAuditSummary;
+  humanFeedbackUsed?: string;
 }
 
 type CompareViewMode = 'clean' | 'sense-group' | 'inline-diff';
+
+const QUICK_FEEDBACK_PRESETS: Array<{ label: string; text: string }> = [
+  {
+    label: '收紧句长·去水词',
+    text: '整体收紧句长，删掉多余的形容词、副词和解释性水词，让叙述更利落克制。',
+  },
+  {
+    label: '去 AI 修饰腔',
+    text: '彻底清理“微微/缓缓/轻轻/深深/仿佛/不禁”等 AI 习惯修饰词，改用干净精准的动词和具体物件白描。',
+  },
+  {
+    label: '对话更自然克制',
+    text: '重写人物对话，去掉书面说教感和多余提示语，多用生活化停顿与潜台词。',
+  },
+  {
+    label: '结尾落到实景',
+    text: '删掉结尾处的抒情拔高或主题总结，把最后一两段落在具体动作或冷峻画面上戛然而止。',
+  },
+];
 
 const PLAIN_TEST_PASSAGE = `那天下午下着小雨，我提前半小时到了城东的老火车站。候车室里人不多，空气里有一股潮湿的灰尘味，角落里的暖气片发出轻微的响声。我找了个靠窗的木头长椅坐下，看着外面的站台和生锈的铁轨，心里忽然觉得有点空落落的，不太确定自己这一趟到底该不该回去。
 
@@ -309,11 +339,18 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
 
   const [sourceText, setSourceText] = useState<string>('');
   const [intensity, setIntensity] = useState<StyleIntensity>('standard');
-  const [autoRefine, setAutoRefine] = useState<boolean>(true);
+  const [longTextMode, setLongTextMode] = useState<LongTextMode>('single-pass');
+  const [autoRefine, setAutoRefine] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<CompareViewMode>('clean');
 
   const [rounds, setRounds] = useState<TransferRound[]>([]);
   const [selectedRoundIdx, setSelectedRoundIdx] = useState<number>(0);
+
+  // Human-in-the-loop second-pass revision state
+  const [humanFeedback, setHumanFeedback] = useState<string>('');
+  const [attachLocalAudit, setAttachLocalAudit] = useState<boolean>(true);
+  const [importedFileName, setImportedFileName] = useState<string | null>(null);
+  const [auditExpanded, setAuditExpanded] = useState<boolean>(false);
 
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string>('');
@@ -335,6 +372,7 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
   } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const sourceFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const persistRunSnapshot = (
     runId: string,
@@ -352,15 +390,19 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
       label: r.label,
       outputText: r.text,
       outputChars: r.text.replace(/\s+/g, '').length,
-      beforeDelta: r.critique?.beforeDelta ?? null,
-      afterDelta: r.critique?.afterDelta ?? null,
-      deltaImprovementPct: r.critique?.deltaImprovementPct ?? null,
+      beforeDelta: r.critique?.beforeDelta ?? r.localAudit?.beforeDelta ?? null,
+      afterDelta: r.critique?.afterDelta ?? r.localAudit?.afterDelta ?? null,
+      deltaImprovementPct:
+        r.critique?.deltaImprovementPct ?? r.localAudit?.deltaImprovementPct ?? null,
       semanticFidelityScore: r.critique?.semanticFidelityScore ?? null,
       fluencyScore: r.critique?.fluencyScore ?? null,
-      violatedAntiPatterns: r.critique?.violatedAntiPatterns ?? [],
-      actionableFeedback: r.critique?.actionableFeedback ?? [],
+      violatedAntiPatterns:
+        r.critique?.violatedAntiPatterns ?? r.localAudit?.lexiconViolations ?? [],
+      actionableFeedback:
+        r.critique?.actionableFeedback ??
+        (r.humanFeedbackUsed ? [`[人工意见] ${r.humanFeedbackUsed}`] : []),
       passed: r.critique?.passed ?? null,
-      metricGaps: r.critique?.metricGaps ?? [],
+      metricGaps: r.critique?.metricGaps ?? r.localAudit?.metricGaps ?? [],
     }));
 
     const record: ExperimentRecord = {
@@ -370,7 +412,10 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
       profileId: profile.id,
       profileName: profile.name,
       authorHint: profile.authorHint,
-      modelId: modelSelection.modelId,
+      modelId:
+        modelSelection.provider === 'external'
+          ? `external:${modelSelection.modelId || 'default'}`
+          : modelSelection.modelId,
       intensity,
       autoRefine,
       detectedScene: meta.detectedScene,
@@ -392,7 +437,9 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
   }, []);
 
   const sourceCharCount = useMemo(() => sourceText.replace(/\s+/g, '').length, [sourceText]);
-  const willUseSlidingWindow = sourceText.trim().length > 1200;
+  const willUseSlidingWindow =
+    (longTextMode === 'windowed' && sourceText.trim().length > 1800) ||
+    sourceText.trim().length > 5500;
 
   const activeRound = rounds[Math.min(selectedRoundIdx, Math.max(0, rounds.length - 1))] ?? null;
 
@@ -440,6 +487,47 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
     abortRef.current?.abort();
   };
 
+  const handleImportSourceFile = async (file: File | null) => {
+    if (!file) return;
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith('.txt') && !lower.endsWith('.md')) {
+      setErrorMessage('仅支持导入 .txt 或 .md 格式的待仿写文本文件。');
+      return;
+    }
+    try {
+      const content = await file.text();
+      setSourceText(content);
+      setImportedFileName(file.name);
+      setLastCompiledMeta(null);
+      setErrorMessage(null);
+    } catch {
+      setErrorMessage('读取本地文本文件失败，请确认文件为 UTF-8 编码。');
+    }
+  };
+
+  const handleExportOutputTxt = () => {
+    if (!activeRound || !activeProfile) return;
+    const safeName = `${activeProfile.name}_${activeRound.label}`.replace(/[\\/:*?"<>|\s]+/g, '_');
+    const blob = new Blob([activeRound.text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${safeName}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleAppendQuickFeedback = (snippet: string) => {
+    setHumanFeedback((prev) => {
+      const trimmed = prev.trim();
+      if (!trimmed) return snippet;
+      if (trimmed.includes(snippet)) return trimmed;
+      return `${trimmed}\n${snippet}`;
+    });
+  };
+
   const handleRunTransfer = async () => {
     if (!activeProfile || !sourceText.trim() || isRunning) return;
 
@@ -458,12 +546,15 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
     abortRef.current = controller;
 
     try {
-      // 1. Initial Draft Generation
+      // 1. Initial Draft Generation (supports ~4,000-5,500 chars in one coherent pass)
       setStatusMessage('正在编译提示词并检索最匹配场景范例……');
       const genResult = await generateStyledText({
         profile: activeProfile,
         sourceText,
         intensity,
+        longTextMode,
+        provider: modelSelection.provider,
+        externalConfig: modelSelection.externalConfig,
         useProModel: modelSelection.mode === 'pro',
         modelId: modelSelection.modelId,
         signal: controller.signal,
@@ -478,89 +569,106 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
       };
       setLastCompiledMeta(compiledMeta);
 
+      // Instant zero-API local stylometric + avoid-lexicon audit
+      const localAudit = evaluateLocalAuditOnly(activeProfile, sourceText, genResult.outputText);
+
       const draftRound: TransferRound = {
         roundIndex: 0,
         label: '初稿',
         text: genResult.outputText,
         critique: null,
+        localAudit,
       };
-      setRounds([draftRound]);
-      setSelectedRoundIdx(0);
-
-      // 2. Critic Evaluation on Draft
-      setStatusMessage("正在执行本地 Burrows' Delta 重算与 LLM 语义保真评审……");
-      const draftCritique = await evaluateTransferQuality({
-        profile: activeProfile,
-        sourceText,
-        generatedText: genResult.outputText,
-        round: 1,
-        modelId: modelSelection.mode === 'custom' ? modelSelection.modelId : undefined,
-        signal: controller.signal,
-      });
-
-      const evaluatedDraft: TransferRound = {
-        ...draftRound,
-        critique: draftCritique,
-      };
-      let history: TransferRound[] = [evaluatedDraft];
+      let history: TransferRound[] = [draftRound];
       setRounds(history);
+      setSelectedRoundIdx(0);
       persistRunSnapshot(runId, activeProfile, compiledMeta, history);
 
-      // 3. Automatic Closed-Loop Refinement (up to 2 rounds if enabled & not passed)
-      if (autoRefine && !draftCritique.passed) {
-        let currentText = genResult.outputText;
-        let currentCritique = draftCritique;
+      // 2. Optional AI Semantic Critique & Automatic Closed-Loop Refinement
+      if (autoRefine) {
+        setStatusMessage("正在执行本地 Burrows' Delta 重算与 AI 语义保真评审……");
+        const draftCritique = await evaluateTransferQuality({
+          profile: activeProfile,
+          sourceText,
+          generatedText: genResult.outputText,
+          round: 1,
+          provider: modelSelection.provider,
+          externalConfig: modelSelection.externalConfig,
+          modelId:
+            modelSelection.provider === 'external' || modelSelection.mode === 'custom'
+              ? modelSelection.modelId
+              : undefined,
+          signal: controller.signal,
+        });
 
-        for (let refinePass = 1; refinePass <= 2; refinePass++) {
-          if (controller.signal.aborted) {
-            throw new DOMException('任务已中止', 'AbortError');
-          }
-          setStatusMessage(
-            `初检未完全达标，正在自动执行第 ${refinePass}/2 轮定向精修……`,
-          );
+        history = [{ ...draftRound, critique: draftCritique }];
+        setRounds(history);
+        persistRunSnapshot(runId, activeProfile, compiledMeta, history);
 
-          const refinedText = await refineStyledText({
-            profile: activeProfile,
-            sourceText,
-            draftText: currentText,
-            critique: currentCritique,
-            intensity,
-            useProModel: modelSelection.mode === 'pro',
-            modelId: modelSelection.modelId,
-            signal: controller.signal,
-          });
+        if (!draftCritique.passed) {
+          let currentText = genResult.outputText;
+          let currentCritique = draftCritique;
 
-          const newRoundPending: TransferRound = {
-            roundIndex: refinePass,
-            label: `精修第 ${refinePass} 轮`,
-            text: refinedText,
-            critique: null,
-          };
-          history = [...history, newRoundPending];
-          setRounds(history);
-          setSelectedRoundIdx(history.length - 1);
+          for (let refinePass = 1; refinePass <= 2; refinePass++) {
+            if (controller.signal.aborted) {
+              throw new DOMException('任务已中止', 'AbortError');
+            }
+            setStatusMessage(
+              `初检未完全达标，正在自动执行第 ${refinePass}/2 轮定向精修……`,
+            );
 
-          setStatusMessage(`正在对精修第 ${refinePass} 轮执行质检复评……`);
-          const nextCritique = await evaluateTransferQuality({
-            profile: activeProfile,
-            sourceText,
-            generatedText: refinedText,
-            round: refinePass + 1,
-            modelId: modelSelection.mode === 'custom' ? modelSelection.modelId : undefined,
-            signal: controller.signal,
-          });
+            const refinedText = await refineStyledText({
+              profile: activeProfile,
+              sourceText,
+              draftText: currentText,
+              critique: currentCritique,
+              intensity,
+              provider: modelSelection.provider,
+              externalConfig: modelSelection.externalConfig,
+              useProModel: modelSelection.mode === 'pro',
+              modelId: modelSelection.modelId,
+              signal: controller.signal,
+            });
 
-          history = history.map((r, idx) =>
-            idx === history.length - 1 ? { ...r, critique: nextCritique } : r,
-          );
-          setRounds(history);
-          persistRunSnapshot(runId, activeProfile, compiledMeta, history);
+            const nextLocalAudit = evaluateLocalAuditOnly(activeProfile, sourceText, refinedText);
+            const newRoundPending: TransferRound = {
+              roundIndex: refinePass,
+              label: `自动精修第 ${refinePass} 轮`,
+              text: refinedText,
+              critique: null,
+              localAudit: nextLocalAudit,
+            };
+            history = [...history, newRoundPending];
+            setRounds(history);
+            setSelectedRoundIdx(history.length - 1);
 
-          currentText = refinedText;
-          currentCritique = nextCritique;
+            setStatusMessage(`正在对自动精修第 ${refinePass} 轮执行质检复评……`);
+            const nextCritique = await evaluateTransferQuality({
+              profile: activeProfile,
+              sourceText,
+              generatedText: refinedText,
+              round: refinePass + 1,
+              provider: modelSelection.provider,
+              externalConfig: modelSelection.externalConfig,
+              modelId:
+                modelSelection.provider === 'external' || modelSelection.mode === 'custom'
+                  ? modelSelection.modelId
+                  : undefined,
+              signal: controller.signal,
+            });
 
-          if (nextCritique.passed) {
-            break;
+            history = history.map((r, idx) =>
+              idx === history.length - 1 ? { ...r, critique: nextCritique } : r,
+            );
+            setRounds(history);
+            persistRunSnapshot(runId, activeProfile, compiledMeta, history);
+
+            currentText = refinedText;
+            currentCritique = nextCritique;
+
+            if (nextCritique.passed) {
+              break;
+            }
           }
         }
       }
@@ -577,6 +685,121 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
           err instanceof Error ? err.message : '仿写或质检流程失败，请稍后重试。',
         );
       }
+      setStatusMessage('');
+    } finally {
+      setIsRunning(false);
+      abortRef.current = null;
+    }
+  };
+
+  const handleRunHumanRevision = async () => {
+    if (!activeProfile || !activeRound || !humanFeedback.trim() || isRunning) return;
+
+    setIsRunning(true);
+    setErrorMessage(null);
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const existingHumanCount = rounds.filter((r) => Boolean(r.humanFeedbackUsed)).length;
+    const nextHumanPass = existingHumanCount + 1;
+    const nextRoundIndex = rounds.length;
+    const feedbackSnapshot = humanFeedback.trim();
+
+    try {
+      const revisedText = await reviseWithHumanFeedback({
+        profile: activeProfile,
+        sourceText,
+        draftText: activeRound.text,
+        humanFeedback: feedbackSnapshot,
+        includeLocalAudit: attachLocalAudit,
+        intensity,
+        provider: modelSelection.provider,
+        externalConfig: modelSelection.externalConfig,
+        useProModel: modelSelection.mode === 'pro',
+        modelId: modelSelection.modelId,
+        signal: controller.signal,
+        onProgress: (msg) => setStatusMessage(msg),
+      });
+
+      const localAudit = evaluateLocalAuditOnly(activeProfile, sourceText, revisedText);
+      const nextRound: TransferRound = {
+        roundIndex: nextRoundIndex,
+        label: `人工修正第 ${nextHumanPass} 轮`,
+        text: revisedText,
+        critique: null,
+        localAudit,
+        humanFeedbackUsed: feedbackSnapshot,
+      };
+      const updatedRounds = [...rounds, nextRound];
+      setRounds(updatedRounds);
+      setSelectedRoundIdx(updatedRounds.length - 1);
+      setHumanFeedback('');
+
+      if (currentRunId && modalPreviewData) {
+        persistRunSnapshot(currentRunId, activeProfile, modalPreviewData, updatedRounds);
+      }
+      setStatusMessage('');
+    } catch (err) {
+      const isAborted =
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError');
+      setErrorMessage(
+        isAborted
+          ? '已手动中止二次修正。'
+          : err instanceof Error
+            ? err.message
+            : '按人工意见修正失败，请重试。',
+      );
+      setStatusMessage('');
+    } finally {
+      setIsRunning(false);
+      abortRef.current = null;
+    }
+  };
+
+  const handleRunAiCritiqueOnActive = async () => {
+    if (!activeProfile || !activeRound || isRunning) return;
+
+    setIsRunning(true);
+    setErrorMessage(null);
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const targetIdx = Math.min(selectedRoundIdx, Math.max(0, rounds.length - 1));
+    try {
+      setStatusMessage(`正在对「${activeRound.label}」执行 AI 语义保真与流畅度质检……`);
+      const critique = await evaluateTransferQuality({
+        profile: activeProfile,
+        sourceText,
+        generatedText: activeRound.text,
+        round: activeRound.roundIndex + 1,
+        provider: modelSelection.provider,
+        externalConfig: modelSelection.externalConfig,
+        modelId:
+          modelSelection.provider === 'external' || modelSelection.mode === 'custom'
+            ? modelSelection.modelId
+            : undefined,
+        signal: controller.signal,
+      });
+
+      const updated = rounds.map((r, idx) => (idx === targetIdx ? { ...r, critique } : r));
+      setRounds(updated);
+      setAuditExpanded(true);
+      if (currentRunId && modalPreviewData) {
+        persistRunSnapshot(currentRunId, activeProfile, modalPreviewData, updated);
+      }
+      setStatusMessage('');
+    } catch (err) {
+      const isAborted =
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError');
+      setErrorMessage(
+        isAborted
+          ? '已手动中止 AI 质检。'
+          : err instanceof Error
+            ? err.message
+            : 'AI 质检失败，请稍后重试。',
+      );
       setStatusMessage('');
     } finally {
       setIsRunning(false);
@@ -601,16 +824,20 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
         draftText: activeRound.text,
         critique: activeRound.critique,
         intensity,
+        provider: modelSelection.provider,
+        externalConfig: modelSelection.externalConfig,
         useProModel: modelSelection.mode === 'pro',
         modelId: modelSelection.modelId,
         signal: controller.signal,
       });
 
+      const localAudit = evaluateLocalAuditOnly(activeProfile, sourceText, refinedText);
       const pendingRound: TransferRound = {
         roundIndex: nextRefineNumber,
-        label: `精修第 ${nextRefineNumber} 轮`,
+        label: `自动精修第 ${nextRefineNumber} 轮`,
         text: refinedText,
         critique: null,
+        localAudit,
       };
       const withPending = [...rounds, pendingRound];
       setRounds(withPending);
@@ -622,7 +849,12 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
         sourceText,
         generatedText: refinedText,
         round: nextRefineNumber + 1,
-        modelId: modelSelection.mode === 'custom' ? modelSelection.modelId : undefined,
+        provider: modelSelection.provider,
+        externalConfig: modelSelection.externalConfig,
+        modelId:
+          modelSelection.provider === 'external' || modelSelection.mode === 'custom'
+            ? modelSelection.modelId
+            : undefined,
         signal: controller.signal,
       });
 
@@ -713,122 +945,119 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
   const activeCritique = activeRound?.critique ?? null;
 
   return (
-    <div className="max-w-[1440px] mx-auto px-6 py-7 space-y-6">
-      {/* Header & Top Control Bar */}
-      <div className="pb-6 border-b border-[#E7E5E4] space-y-5">
-        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
-          <div>
-            <p className="text-xs font-medium tracking-wider text-[#78716C] mb-1.5">
-              工作区二 · 意群级受控仿写与 Critic-Refiner 质检闭环
-            </p>
-            <h1 className="text-2xl font-serif font-semibold text-[#1C1917] tracking-tight">
-              受控仿写工作台
+    <div className="max-w-[1440px] mx-auto px-6 py-6 space-y-5">
+      {/* Compact Editorial Header + Secondary Utilities */}
+      <div className="pb-5 border-b border-[#E6E2DC] space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-baseline gap-3">
+            <h1 className="text-xl font-serif font-semibold text-[#1C1917] tracking-tight">
+              章节仿写
             </h1>
+            <p className="text-xs text-[#78716C]">
+              以当前标准文风直出约 4,000 字整章初稿，审阅后直接提出人工意见做二次修正
+            </p>
           </div>
-          <div className="text-xs text-[#57534E] flex flex-wrap items-center gap-2">
-            <span>基准：{activeBaselineName}</span>
-            <button
-              type="button"
-              onClick={onOpenBaselineModal}
-              className="inline-flex items-center gap-1 text-[#1E3A5F] hover:underline cursor-pointer"
-            >
-              <Database className="w-3 h-3" />
-              切换默认基准
-            </button>
-            <span aria-hidden="true">·</span>
-            <span>模型：{modelSelection.modelId}</span>
-          </div>
-        </div>
-
-        {/* Control Bar */}
-        <div className="bg-white border border-[#E7E5E4] rounded-lg px-4 py-3.5 flex flex-wrap items-center justify-between gap-4">
-          {/* Left Controls: Target Profile + Intensity */}
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="flex items-center gap-2">
-              <label
-                htmlFor="studio-profile-select"
-                className="text-xs font-medium text-[#57534E] whitespace-nowrap"
-              >
-                目标文风
-              </label>
-              <select
-                id="studio-profile-select"
-                value={activeProfile.id}
-                disabled={isRunning}
-                onChange={(e) => {
-                  onSelectProfile(e.target.value);
-                  setLastCompiledMeta(null);
-                }}
-                className="px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-[#FAF8F5] border border-[#E7E5E4] rounded-md focus:outline-none focus:border-[#B42318] max-w-[230px]"
-              >
-                {profiles.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="h-4 w-[1px] bg-[#E7E5E4] hidden sm:block" aria-hidden="true" />
-
-            {/* 3-Tier Intensity Switch */}
-            <div className="flex items-center gap-1 p-0.5 bg-[#FAF8F5] border border-[#E7E5E4] rounded-md">
-              {INTENSITY_OPTIONS.map((opt) => {
-                const isSelected = intensity === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    disabled={isRunning}
-                    onClick={() => {
-                      setIntensity(opt.value);
-                      setLastCompiledMeta(null);
-                    }}
-                    title={opt.desc}
-                    className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                      isSelected
-                        ? 'bg-white text-[#B42318] shadow-xs'
-                        : 'text-[#57534E] hover:text-[#1C1917]'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Right Controls: Auto Refine Switch + Prompt Preview + Experiment JSONL */}
-          <div className="flex flex-wrap items-center gap-3">
-            <label className="inline-flex items-center gap-2 text-xs text-[#44403C] cursor-pointer select-none whitespace-nowrap">
-              <input
-                type="checkbox"
-                checked={autoRefine}
-                disabled={isRunning}
-                onChange={(e) => setAutoRefine(e.target.checked)}
-                className="w-4 h-4 rounded border-[#D6D3D1] accent-[#B42318] cursor-pointer"
-              />
-              <span>自动闭环质检精修（至多 2 轮）</span>
-            </label>
-
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setPromptModalOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1E3A5F] bg-[#FAF8F5] hover:bg-[#F0EEEB] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1E3A5F] bg-white hover:bg-[#F8F6F2] border border-[#E6E2DC] rounded-md transition-colors cursor-pointer whitespace-nowrap"
             >
               <Eye className="w-3.5 h-3.5" />
-              查看编译 Prompt
+              预览 Prompt
             </button>
-
             <button
               type="button"
               onClick={() => setHistoryModalOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#44403C] bg-[#FAF8F5] hover:bg-[#F0EEEB] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap tabular-figure"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#44403C] bg-white hover:bg-[#F8F6F2] border border-[#E6E2DC] rounded-md transition-colors cursor-pointer whitespace-nowrap tabular-figure"
             >
               <FileSpreadsheet className="w-3.5 h-3.5 text-[#B42318]" />
-              实验批次 ({experimentRecords.length})
+              历史批次 ({experimentRecords.length})
             </button>
           </div>
+        </div>
+
+        {/* Clean Single-Row Studio Control Bar */}
+        <div className="bg-white border border-[#E6E2DC] rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-3.5">
+            {/* 3-Tier Intensity Switch */}
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-[#78716C] whitespace-nowrap">强度</span>
+              <div className="flex items-center gap-1 p-0.5 bg-[#F8F6F2] border border-[#E6E2DC] rounded-md">
+                {INTENSITY_OPTIONS.map((opt) => {
+                  const isSelected = intensity === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => {
+                        setIntensity(opt.value);
+                        setLastCompiledMeta(null);
+                      }}
+                      title={opt.desc}
+                      className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                        isSelected
+                          ? 'bg-white text-[#B42318] shadow-xs'
+                          : 'text-[#57534E] hover:text-[#1C1917]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="h-4 w-[1px] bg-[#E6E2DC] hidden sm:block" aria-hidden="true" />
+
+            {/* Single-pass (~4000-5500 chars) vs Windowed Mode */}
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-[#78716C] whitespace-nowrap">篇幅</span>
+              <div className="flex items-center gap-1 p-0.5 bg-[#F8F6F2] border border-[#E6E2DC] rounded-md">
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => setLongTextMode('single-pass')}
+                  title="推荐用于 4,000 字左右整章仿写，一次连贯输出、不切断上下文文气"
+                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    longTextMode === 'single-pass'
+                      ? 'bg-white text-[#1E3A5F] shadow-xs'
+                      : 'text-[#57534E] hover:text-[#1C1917]'
+                  }`}
+                >
+                  整篇直出 (≤5500字)
+                </button>
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => setLongTextMode('windowed')}
+                  title="按约 1,800 字自然段窗口分段承接（上段末尾 240 字文气衔接），适合超长文本"
+                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    longTextMode === 'windowed'
+                      ? 'bg-white text-[#1E3A5F] shadow-xs'
+                      : 'text-[#57534E] hover:text-[#1C1917]'
+                  }`}
+                >
+                  分段承接 (~1800字/段)
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <label
+            className="inline-flex items-center gap-2 text-xs text-[#57534E] cursor-pointer select-none whitespace-nowrap"
+            title="关闭时：初稿完成即刻给出免 Token 本地指标体检，由你人工提出意见做二次修正；开启时：额外调用 AI 评审并自动精修"
+          >
+            <input
+              type="checkbox"
+              checked={autoRefine}
+              disabled={isRunning}
+              onChange={(e) => setAutoRefine(e.target.checked)}
+              className="w-3.5 h-3.5 rounded border-[#D6D3D1] accent-[#B42318] cursor-pointer"
+            />
+            <span>初稿后自动 AI 质检精修</span>
+          </label>
         </div>
 
         {/* Baseline Out-of-Sync Reminder for Active Profile */}
@@ -906,21 +1135,24 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
         <section className="bg-white border border-[#E7E5E4] rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-[#E7E5E4] flex flex-wrap items-center justify-between gap-3 bg-[#FAF8F5]/60">
             <div className="flex flex-wrap items-center gap-2">
-              {rounds.map((r, idx) => (
-                <button
-                  key={r.roundIndex}
-                  type="button"
-                  onClick={() => setSelectedRoundIdx(idx)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap tabular-figure ${
-                    idx === selectedRoundIdx
-                      ? 'bg-[#1C1917] text-white border-[#1C1917]'
-                      : 'bg-white text-[#44403C] border-[#E7E5E4] hover:border-[#D6D3D1]'
-                  }`}
-                >
-                  {r.label}
-                  {r.critique ? ` · Δ${r.critique.afterDelta.toFixed(2)}` : ''}
-                </button>
-              ))}
+              {rounds.map((r, idx) => {
+                const deltaVal = r.critique?.afterDelta ?? r.localAudit?.afterDelta;
+                return (
+                  <button
+                    key={r.roundIndex}
+                    type="button"
+                    onClick={() => setSelectedRoundIdx(idx)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap tabular-figure ${
+                      idx === selectedRoundIdx
+                        ? 'bg-[#1C1917] text-white border-[#1C1917]'
+                        : 'bg-white text-[#44403C] border-[#E7E5E4] hover:border-[#D6D3D1]'
+                    }`}
+                  >
+                    {r.label}
+                    {deltaVal !== undefined ? ` · Δ${deltaVal.toFixed(2)}` : ''}
+                  </button>
+                );
+              })}
               <span className="text-[11px] text-[#78716C] ml-1">
                 以意群单元对齐 · 允许按目标节奏自由拆合句子
               </span>
@@ -928,6 +1160,14 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
 
             <div className="flex items-center gap-2">
               <CompareModeSwitch mode={viewMode} onChange={setViewMode} />
+              <button
+                type="button"
+                onClick={handleExportOutputTxt}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-white hover:bg-[#FAF8F5] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                导出 .txt
+              </button>
               <button
                 type="button"
                 onClick={() => void handleCopyOutput()}
@@ -980,31 +1220,58 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
                 <span className="text-xs font-mono text-[#78716C] tabular-figure">
                   {sourceCharCount.toLocaleString()} 字
                 </span>
+                {importedFileName && (
+                  <span className="text-[11px] text-[#1E3A5F] truncate max-w-[140px]">
+                    ({importedFileName})
+                  </span>
+                )}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={sourceFileInputRef}
+                  type="file"
+                  accept=".txt,.md,text/plain,text/markdown"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleImportSourceFile(e.target.files?.[0] ?? null);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => sourceFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#1E3A5F] bg-[#FAF8F5] hover:bg-[#F0EEEB] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                  title="导入本地 .txt 或 .md 章节草稿（支持 4,000 字以上长章）"
+                >
+                  <Upload className="w-3 h-3" />
+                  导入 .txt/.md
+                </button>
                 <button
                   type="button"
                   disabled={isRunning}
                   onClick={() => {
                     setSourceText(PLAIN_TEST_PASSAGE);
+                    setImportedFileName(null);
                     setLastCompiledMeta(null);
                   }}
                   className="px-2.5 py-1 text-xs font-medium text-[#44403C] bg-[#FAF8F5] hover:bg-[#F0EEEB] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  填入平实白话测试段
+                  示例白话段
                 </button>
                 <button
                   type="button"
                   disabled={isRunning}
                   onClick={() => {
                     setSourceText(LONG_TEST_PASSAGE);
+                    setImportedFileName(null);
                     setLastCompiledMeta(null);
                   }}
-                  className="px-2.5 py-1 text-xs text-[#78716C] hover:text-[#1C1917] transition-colors cursor-pointer whitespace-nowrap"
-                  title="填入超过 1,200 字的测试段以验证滑动窗口分段承接"
+                  className="px-2 py-1 text-xs text-[#78716C] hover:text-[#1C1917] transition-colors cursor-pointer whitespace-nowrap"
+                  title="填入约 1,300 字示例文本"
                 >
-                  长文测试 (&gt;1200字)
+                  长段示例
                 </button>
               </div>
             </div>
@@ -1014,25 +1281,28 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
               disabled={isRunning}
               onChange={(e) => {
                 setSourceText(e.target.value);
+                setImportedFileName(null);
                 setLastCompiledMeta(null);
               }}
-              rows={15}
-              placeholder="在此输入或粘贴平实白话段落，或点击右上角“填入平实白话测试段”……"
-              className="flex-1 w-full px-4 py-3.5 text-[15px] literary-prose bg-[#FAF8F5] border border-[#E7E5E4] rounded-md text-[#1C1917] placeholder:text-[#A8A29E] focus:outline-none focus:border-[#B42318] focus:bg-white transition-colors resize-y min-h-[340px]"
+              rows={18}
+              placeholder="在此粘贴待仿写的整章草稿（推荐 3,000–5,000 字），或点击右上角「导入 .txt/.md」直接载入本地章节……"
+              className="flex-1 w-full px-4 py-4 text-[15px] literary-prose bg-[#F8F6F2] border border-[#E6E2DC] rounded-md text-[#1C1917] placeholder:text-[#A8A29E] focus:outline-none focus:border-[#B42318] focus:bg-white transition-colors resize-y min-h-[440px]"
             />
 
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
               <div className="text-xs text-[#78716C]">
                 {willUseSlidingWindow ? (
                   <span className="text-[#1E3A5F] font-medium">
-                    超过 1,200 字：已自动启用 600–900 字自然段滑动窗口（上段末尾 180 字文气承接）
+                    将采用自然段滑动窗口分段承接（每段约 1,500–2,000 字，保留上段 240 字文气衔接）
                   </span>
                 ) : sourceCharCount > 0 && sourceCharCount < 200 ? (
                   <span className="text-[#9A3412]">
                     当前不足 200 字，质检时将自动放宽局部统计密度权重
                   </span>
                 ) : (
-                  <span>点击运行后将自动完成仿写与 Burrows&apos; Delta + 语义双维质检</span>
+                  <span>
+                    整篇直出模式（支持约 4,000–5,500 字整章连贯输出），出稿后可直接写人工意见做二次修正
+                  </span>
                 )}
               </div>
 
@@ -1069,6 +1339,7 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
                 ) : (
                   rounds.map((r, idx) => {
                     const isSelected = idx === selectedRoundIdx;
+                    const deltaVal = r.critique?.afterDelta ?? r.localAudit?.afterDelta;
                     return (
                       <button
                         key={r.roundIndex}
@@ -1081,10 +1352,8 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
                         }`}
                       >
                         {r.label}
-                        {r.critique && (
-                          <span className="ml-1.5 opacity-80">
-                            Δ{r.critique.afterDelta.toFixed(2)}
-                          </span>
+                        {deltaVal !== undefined && (
+                          <span className="ml-1.5 opacity-80">Δ{deltaVal.toFixed(2)}</span>
                         )}
                       </button>
                     );
@@ -1092,10 +1361,19 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
                 )}
               </div>
 
-              {/* View Mode Switch + Copy */}
+              {/* View Mode Switch + Export + Copy */}
               {activeRound && (
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <CompareModeSwitch mode={viewMode} onChange={setViewMode} />
+                  <button
+                    type="button"
+                    onClick={handleExportOutputTxt}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#44403C] bg-[#FAF8F5] hover:bg-[#F0EEEB] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                    title="下载当前轮次成稿为纯文本 .txt"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    导出 .txt
+                  </button>
                   <button
                     type="button"
                     onClick={() => void handleCopyOutput()}
@@ -1112,21 +1390,28 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
               )}
             </div>
 
+            {activeRound?.humanFeedbackUsed && (
+              <div className="px-3.5 py-2 bg-[#FAF8F5] border border-[#E7E5E4] rounded-md text-xs text-[#57534E] leading-relaxed">
+                <span className="font-medium text-[#1E3A5F]">本轮人工修正依据：</span>
+                {activeRound.humanFeedbackUsed}
+              </div>
+            )}
+
             {!activeRound ? (
-              <div className="flex-1 min-h-[340px] bg-[#FAF8F5] border border-dashed border-[#E7E5E4] rounded-md flex flex-col items-center justify-center p-8 text-center">
+              <div className="flex-1 min-h-[440px] bg-[#F8F6F2] border border-dashed border-[#E6E2DC] rounded-md flex flex-col items-center justify-center p-8 text-center">
                 <Feather className="w-6 h-6 text-[#A8A29E] mb-3" />
                 <p className="text-sm font-serif font-medium text-[#44403C]">
                   等待生成「{activeProfile.name}」风格成稿
                 </p>
                 <p className="text-xs text-[#78716C] mt-1.5 max-w-sm leading-relaxed">
-                  你可以先点击右上角“查看编译 Prompt”预览自动转译的 Z-score 硬约束与检索命中的范例，再点击“开始受控仿写”。
+                  支持一次投入约 4,000 字整章草稿直出成稿；出稿后可在下方直接输入你的修改意见，一键执行人工二次修正并保留每轮版本对比。
                 </p>
               </div>
             ) : viewMode === 'inline-diff' ? (
-              <div className="flex-1 min-h-[340px] max-h-[520px] overflow-y-auto px-4 py-3.5 bg-[#FAF8F5] border border-[#E7E5E4] rounded-md text-[15px] literary-prose text-[#1C1917] whitespace-pre-wrap">
-                <div className="mb-3 pb-2 border-b border-[#E7E5E4] flex items-center gap-4 text-[11px] font-sans text-[#78716C]">
+              <div className="flex-1 min-h-[440px] max-h-[600px] overflow-y-auto px-4 py-4 bg-[#F8F6F2] border border-[#E6E2DC] rounded-md text-[15px] literary-prose text-[#1C1917] whitespace-pre-wrap">
+                <div className="mb-3 pb-2 border-b border-[#E6E2DC] flex items-center gap-4 text-[11px] font-sans text-[#78716C]">
                   <span>行内词级差异视图</span>
-                  <span className="bg-[#F0EEEB] text-[#78716C] line-through px-1 rounded">
+                  <span className="bg-[#F3EFE9] text-[#78716C] line-through px-1 rounded">
                     原文删改
                   </span>
                   <span className="bg-[#B42318]/10 text-[#912018] px-1 rounded">仿写新增</span>
@@ -1137,7 +1422,7 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
                     return (
                       <del
                         key={i}
-                        className="bg-[#E7E5E4]/80 text-[#78716C] line-through decoration-[#A8A29E] px-0.5 rounded-xs"
+                        className="bg-[#E6E2DC]/80 text-[#78716C] line-through decoration-[#A8A29E] px-0.5 rounded-xs"
                       >
                         {tok.text}
                       </del>
@@ -1154,7 +1439,7 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
                 })}
               </div>
             ) : (
-              <div className="flex-1 min-h-[340px] max-h-[520px] overflow-y-auto px-4 py-3.5 bg-[#FAF8F5] border border-[#E7E5E4] rounded-md text-[15px] literary-prose text-[#1C1917] whitespace-pre-wrap">
+              <div className="flex-1 min-h-[440px] max-h-[600px] overflow-y-auto px-4 py-4 bg-[#F8F6F2] border border-[#E6E2DC] rounded-md text-[15px] literary-prose text-[#1C1917] whitespace-pre-wrap">
                 {activeRound.text}
               </div>
             )}
@@ -1171,16 +1456,87 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
         </div>
       )}
 
-      {/* BOTTOM: Critic-Refiner Diagnostic Panel */}
+      {/* HUMAN-IN-THE-LOOP SECOND-PASS REVISION PANEL */}
       {activeRound && (
-        <section className="bg-white border border-[#E7E5E4] rounded-lg p-6 space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#F0EEEB]">
+        <section className="bg-white border border-[#E7E5E4] rounded-lg p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3.5 border-b border-[#F0EEEB]">
             <div className="space-y-0.5">
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-2">
+                <MessageSquarePlus className="w-4 h-4 text-[#B42318] shrink-0" />
                 <h2 className="text-base font-serif font-semibold text-[#1C1917]">
-                  质检诊断面板（Critic Report · {activeRound.label}）
+                  人工审校与二次修正（基于「{activeRound.label}」）
                 </h2>
-                {activeCritique && (
+              </div>
+              <p className="text-xs text-[#78716C]">
+                读完本轮成稿后，直接写出你想改的地方（如某段节奏太慢、对话发飘、删掉抒情尾声、换一种视角等），模型将以你的意见为最高优先级执行局部精修并生成新版本。
+              </p>
+            </div>
+          </div>
+
+          {/* Quick-insert writer revision helpers */}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] text-[#78716C] shrink-0">快捷插入常用改稿指令：</span>
+            {QUICK_FEEDBACK_PRESETS.map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                disabled={isRunning}
+                onClick={() => handleAppendQuickFeedback(preset.text)}
+                className="px-2.5 py-1 text-xs text-[#44403C] bg-[#FAF8F5] hover:bg-[#F0EEEB] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+              >
+                + {preset.label}
+              </button>
+            ))}
+          </div>
+
+          <textarea
+            value={humanFeedback}
+            disabled={isRunning}
+            onChange={(e) => setHumanFeedback(e.target.value)}
+            rows={4}
+            placeholder="例：1. 第三段心理描写太满，删掉解释句，改用人物手部动作表现紧张；2. 整体句长再收紧一点，清理“缓缓/微微”等词；3. 结尾不要点题升华，停在列车进站的汽笛声上即可。"
+            className="w-full px-4 py-3 text-sm bg-[#FAF8F5] border border-[#E7E5E4] rounded-md text-[#1C1917] placeholder:text-[#A8A29E] focus:outline-none focus:border-[#B42318] focus:bg-white transition-colors resize-y leading-relaxed"
+          />
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <label className="inline-flex items-center gap-2 text-xs text-[#44403C] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={attachLocalAudit}
+                disabled={isRunning}
+                onChange={(e) => setAttachLocalAudit(e.target.checked)}
+                className="w-4 h-4 rounded border-[#D6D3D1] accent-[#B42318] cursor-pointer"
+              />
+              <span>附带当前本地指标偏差与禁止词表超标项一并修正</span>
+            </label>
+
+            <button
+              type="button"
+              disabled={isRunning || !humanFeedback.trim()}
+              onClick={() => void handleRunHumanRevision()}
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-[#B42318] hover:bg-[#912018] disabled:bg-[#D6D3D1] disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {isRunning ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Send className="w-4 h-4" />
+              )}
+              按人工意见执行二次修正
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* BOTTOM: Collapsible Stylometric Audit & Optional AI Critic Panel */}
+      {activeRound && (
+        <section className="bg-white border border-[#E6E2DC] rounded-lg px-6 py-4 space-y-5">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="text-sm font-serif font-semibold text-[#1C1917]">
+                  文体指标体检（{activeRound.label}）
+                </h2>
+                {activeCritique ? (
                   <span
                     className={`inline-flex items-center gap-1 text-xs font-semibold ${
                       activeCritique.passed ? 'text-[#15803D]' : 'text-[#9A3412]'
@@ -1189,60 +1545,237 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
                     {activeCritique.passed ? (
                       <>
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        综合质检通过
+                        AI 质检通过
                       </>
                     ) : (
                       <>
                         <AlertTriangle className="w-3.5 h-3.5" />
-                        建议定向精修
+                        建议继续精修
                       </>
                     )}
                   </span>
+                ) : (
+                  <span className="text-xs text-[#78716C]">本地零 Token 体检</span>
+                )}
+                {(activeCritique || activeRound.localAudit) && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-[#57534E] tabular-figure">
+                    <span aria-hidden="true" className="text-[#D6D1C9]">
+                      ·
+                    </span>
+                    <span>
+                      Δ {(activeCritique?.beforeDelta ?? activeRound.localAudit!.beforeDelta).toFixed(2)} →{' '}
+                      <strong className="font-mono text-[#B42318]">
+                        {(activeCritique?.afterDelta ?? activeRound.localAudit!.afterDelta).toFixed(2)}
+                      </strong>
+                    </span>
+                    <span aria-hidden="true" className="text-[#D6D1C9]">
+                      ·
+                    </span>
+                    <span
+                      className={
+                        (activeCritique?.deltaImprovementPct ??
+                          activeRound.localAudit!.deltaImprovementPct) >= 0
+                          ? 'text-[#15803D] font-medium'
+                          : 'text-[#B42318] font-medium'
+                      }
+                    >
+                      {(activeCritique?.deltaImprovementPct ??
+                        activeRound.localAudit!.deltaImprovementPct) >= 0
+                        ? `贴近 +${(
+                            activeCritique?.deltaImprovementPct ??
+                            activeRound.localAudit!.deltaImprovementPct
+                          ).toFixed(1)}%`
+                        : `偏离 ${(
+                            activeCritique?.deltaImprovementPct ??
+                            activeRound.localAudit!.deltaImprovementPct
+                          ).toFixed(1)}%`}
+                    </span>
+                    {!activeCritique && activeRound.localAudit && (
+                      <>
+                        <span aria-hidden="true" className="text-[#D6D1C9]">
+                          ·
+                        </span>
+                        <span
+                          className={
+                            activeRound.localAudit.lexiconViolations.length > 0
+                              ? 'text-[#B42318] font-medium'
+                              : 'text-[#15803D]'
+                          }
+                        >
+                          {activeRound.localAudit.lexiconViolations.length > 0
+                            ? `${activeRound.localAudit.lexiconViolations.length} 项词表超标`
+                            : '严控词表通过'}
+                        </span>
+                      </>
+                    )}
+                  </div>
                 )}
               </div>
-              <p className="text-xs text-[#78716C]">
-                综合通过标准：原意保真度 ≥ 82 分 · 语言流畅度 ≥ 80 分 · 零写作禁忌违规
-                {sourceCharCount < 200 && '（短文本已自动放宽定量统计容差）'}
-              </p>
             </div>
 
-            {activeCritique && (
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {currentRunId && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const rec = experimentRecords.find((r) => r.id === currentRunId);
-                      if (rec) exportRecordsToJsonl([rec], `mowen_${activeProfile.name}`);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] bg-[#FAF8F5] hover:bg-[#F0EEEB] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    导出本次 JSONL
-                  </button>
-                )}
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {currentRunId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const rec = experimentRecords.find((r) => r.id === currentRunId);
+                    if (rec) exportRecordsToJsonl([rec], `mowen_${activeProfile.name}`);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#44403C] bg-[#F8F6F2] hover:bg-[#F3EFE9] border border-[#E6E2DC] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  导出 JSONL
+                </button>
+              )}
+              {!activeCritique ? (
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => void handleRunAiCritiqueOnActive()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1E3A5F] bg-[#F8F6F2] hover:bg-[#F3EFE9] border border-[#1E3A5F]/30 disabled:opacity-50 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {isRunning ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  执行 AI 语义质检
+                </button>
+              ) : (
                 <button
                   type="button"
                   disabled={isRunning}
                   onClick={() => void handleManualRefine()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#1E3A5F] hover:bg-[#162C49] disabled:bg-[#D6D3D1] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-[#1E3A5F] hover:bg-[#162C49] disabled:bg-[#D6D3D1] rounded-md transition-colors cursor-pointer whitespace-nowrap"
                 >
                   {isRunning ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Wand2 className="w-3.5 h-3.5" />
                   )}
-                  依据当前诊断单执行定向精修
+                  依据 AI 诊断单精修
                 </button>
-              </div>
-            )}
+              )}
+              <button
+                type="button"
+                onClick={() => setAuditExpanded((prev) => !prev)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#57534E] hover:text-[#1C1917] bg-white border border-[#E6E2DC] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {auditExpanded ? (
+                  <>
+                    收起详情
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  </>
+                ) : (
+                  <>
+                    展开指标详情
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  </>
+                )}
+              </button>
+            </div>
           </div>
 
+          {auditExpanded && (
+            <div className="pt-4 border-t border-[#F3EFE9] space-y-5">
           {!activeCritique ? (
-            <div className="py-6 flex items-center justify-center gap-2 text-xs text-[#57534E]">
-              <Loader2 className="w-4 h-4 text-[#B42318] animate-spin" />
-              <span>正在计算 Burrows&apos; Delta 距离并执行语义保真度评审……</span>
-            </div>
+            activeRound.localAudit ? (
+              <div className="space-y-5">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                  <div className="p-4 bg-[#FAF8F5] border border-[#E7E5E4] rounded-md space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="text-[#57534E]">Burrows&apos; Delta 距离变化（本地）</span>
+                      <span
+                        className={`font-mono font-semibold tabular-figure ${
+                          activeRound.localAudit.deltaImprovementPct >= 0
+                            ? 'text-[#15803D]'
+                            : 'text-[#B42318]'
+                        }`}
+                      >
+                        {activeRound.localAudit.deltaImprovementPct >= 0
+                          ? `贴近 +${activeRound.localAudit.deltaImprovementPct.toFixed(1)}%`
+                          : `偏离 ${activeRound.localAudit.deltaImprovementPct.toFixed(1)}%`}
+                      </span>
+                    </div>
+                    <div className="text-xl font-mono font-semibold text-[#1C1917] tabular-figure">
+                      {activeRound.localAudit.beforeDelta.toFixed(2)}{' '}
+                      <span className="text-[#A8A29E] font-normal mx-1">→</span>{' '}
+                      <span className="text-[#B42318]">
+                        {activeRound.localAudit.afterDelta.toFixed(2)}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#78716C]">
+                      数值越低表示与目标作家的 14 维统计指纹越接近
+                    </p>
+                  </div>
+
+                  {activeRound.localAudit.lexiconViolations.length > 0 ? (
+                    <div className="p-4 bg-[#B42318]/5 border border-[#B42318]/30 rounded-md space-y-1.5">
+                      <h3 className="text-xs font-semibold text-[#B42318] flex items-center gap-1.5">
+                        <ShieldAlert className="w-3.5 h-3.5" />
+                        严控词表超标（{activeRound.localAudit.lexiconViolations.length} 项）
+                      </h3>
+                      <ul className="space-y-1 text-xs text-[#912018] leading-relaxed">
+                        {activeRound.localAudit.lexiconViolations.map((item, idx) => (
+                          <li key={idx}>• {item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : (
+                    <div className="p-4 bg-[#FAF8F5] border border-[#E7E5E4] rounded-md flex items-center gap-2.5 text-xs text-[#15803D]">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>严控词表检测通过：未触发 AI 修饰词或自定义禁止词上限。</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto">
+                  <h3 className="text-xs font-semibold text-[#1C1917] mb-2.5">
+                    关键文体指标对照表（本地即时统计）
+                  </h3>
+                  <table className="w-full text-xs border-collapse">
+                    <thead>
+                      <tr className="border-b border-[#E7E5E4] text-[#78716C]">
+                        <th className="py-2 pr-3 text-left font-medium">文体指标</th>
+                        <th className="py-2 px-3 text-right font-medium">目标基准值</th>
+                        <th className="py-2 px-3 text-right font-medium">改写实测值</th>
+                        <th className="py-2 px-3 text-right font-medium">相对偏差</th>
+                        <th className="py-2 pl-3 text-right font-medium">状态</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#F0EEEB] tabular-figure">
+                      {activeRound.localAudit.metricGaps.map((gap) => (
+                        <tr key={gap.key}>
+                          <td className="py-2.5 pr-3 font-medium text-[#44403C]">{gap.label}</td>
+                          <td className="py-2.5 px-3 text-right font-mono text-[#57534E]">
+                            {formatMetricCell(gap, gap.targetValue)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-[#1C1917] font-medium">
+                            {formatMetricCell(gap, gap.actualValue)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-[#57534E]">
+                            {gap.deviationPct >= 0 ? '+' : ''}
+                            {gap.deviationPct.toFixed(1)}%
+                          </td>
+                          <td className="py-2.5 pl-3 text-right whitespace-nowrap font-medium">
+                            {gap.status === 'ok' && <span className="text-[#15803D]">达标</span>}
+                            {gap.status === 'warn' && (
+                              <span className="text-[#B45309]">轻度偏离</span>
+                            )}
+                            {gap.status === 'fail' && <span className="text-[#B42318]">需调整</span>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              <div className="py-6 flex items-center justify-center gap-2 text-xs text-[#57534E]">
+                <Loader2 className="w-4 h-4 text-[#B42318] animate-spin" />
+                <span>正在计算 Burrows&apos; Delta 距离并执行语义保真度评审……</span>
+              </div>
+            )
           ) : (
             <>
               {/* 3 Core Score Cards */}
@@ -1410,6 +1943,8 @@ export const TransferStudioView: React.FC<TransferStudioViewProps> = ({
                 </div>
               </div>
             </>
+          )}
+            </div>
           )}
         </section>
       )}

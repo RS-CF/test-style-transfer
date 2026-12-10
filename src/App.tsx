@@ -1,16 +1,31 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, SlidersHorizontal } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  Database,
+  Globe,
+  SlidersHorizontal,
+} from 'lucide-react';
 import {
   DEFAULT_MODEL_SELECTION,
   MODEL_PRESETS,
   RETIRED_MODELS,
   type ActiveModelSelection,
+  type ExternalConnectionConfig,
+  type ModelProvider,
+  type ProviderStatusResponse,
 } from './config/models';
 import { BaselineConfigModal } from './components/BaselineConfigModal';
+import { ModelConnectionModal } from './components/ModelConnectionModal';
 import { ProfileLibraryView } from './components/ProfileLibraryView';
 import { ProfilerView } from './components/ProfilerView';
 import { PromptMixerView } from './components/PromptMixerView';
 import { TransferStudioView } from './components/TransferStudioView';
+import { getActiveBaselineName } from './services/baselineService';
+import {
+  connectionToActiveSelection,
+  loadExternalConnections,
+} from './services/externalConnectionService';
+import { fetchProviderStatus } from './services/geminiPipeline';
 import {
   deleteProfile,
   getProfiles,
@@ -25,17 +40,38 @@ type WorkspaceTab = 'profiler' | 'mixer' | 'studio' | 'library';
 const MODEL_STORAGE_KEY = 'mowen_model_selection_v1';
 const ACTIVE_PROFILE_KEY = 'mowen_active_profile_id_v1';
 
-function loadSavedModelSelection(): ActiveModelSelection {
+function loadSavedModelSelection(
+  connections: ExternalConnectionConfig[],
+): ActiveModelSelection {
   try {
     const raw = window.localStorage.getItem(MODEL_STORAGE_KEY);
     if (!raw) return DEFAULT_MODEL_SELECTION;
     const parsed = JSON.parse(raw) as Partial<ActiveModelSelection>;
-    if (parsed && typeof parsed.modelId === 'string' && parsed.modelId.trim()) {
-      const id = parsed.modelId.trim();
-      if (RETIRED_MODELS.has(id)) {
-        return DEFAULT_MODEL_SELECTION;
+    if (!parsed || typeof parsed !== 'object') return DEFAULT_MODEL_SELECTION;
+
+    const provider: ModelProvider = parsed.provider === 'external' ? 'external' : 'builtin';
+    const id = typeof parsed.modelId === 'string' ? parsed.modelId.trim() : '';
+
+    if (provider === 'external') {
+      if (parsed.connectionId) {
+        const matched = connections.find((c) => c.id === parsed.connectionId);
+        if (matched) {
+          return connectionToActiveSelection(matched);
+        }
       }
       return {
+        provider: 'external',
+        mode: 'custom',
+        modelId: id,
+        connectionId: parsed.connectionId,
+        connectionName: parsed.connectionName,
+        externalConfig: parsed.externalConfig,
+      };
+    }
+
+    if (id && !RETIRED_MODELS.has(id)) {
+      return {
+        provider: 'builtin',
         mode: parsed.mode === 'pro' || parsed.mode === 'custom' ? parsed.mode : 'fast',
         modelId: id,
       };
@@ -70,14 +106,32 @@ export default function App() {
   const [baselineModalOpen, setBaselineModalOpen] = useState<boolean>(false);
   const [baselineVersion, setBaselineVersion] = useState<number>(0);
 
+  const [externalConnections, setExternalConnections] = useState<ExternalConnectionConfig[]>(() =>
+    loadExternalConnections(),
+  );
   const [modelSelection, setModelSelection] = useState<ActiveModelSelection>(() =>
-    loadSavedModelSelection(),
+    loadSavedModelSelection(loadExternalConnections()),
   );
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
-  const [customModelDraft, setCustomModelDraft] = useState(
-    modelSelection.mode === 'custom' ? modelSelection.modelId : '',
-  );
-  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [modelModalOpen, setModelModalOpen] = useState(false);
+  const [providerStatus, setProviderStatus] = useState<ProviderStatusResponse | null>(null);
+
+  const activeBaselineName = useMemo(() => {
+    void baselineVersion;
+    return getActiveBaselineName();
+  }, [baselineVersion]);
+
+  const refreshProviderStatus = useCallback(async () => {
+    try {
+      const status = await fetchProviderStatus();
+      setProviderStatus(status);
+    } catch {
+      // Keep last known status silently on transient errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshProviderStatus();
+  }, [refreshProviderStatus]);
 
   useEffect(() => {
     try {
@@ -99,34 +153,40 @@ export default function App() {
     }
   }, [activeProfileId]);
 
+  // Quietly wake up the preview container when opening or returning to the tab
   useEffect(() => {
-    const handleOutsideClick = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setModelMenuOpen(false);
+    let lastPing = 0;
+    const warmUp = () => {
+      const now = Date.now();
+      if (now - lastPing < 30_000) return;
+      lastPing = now;
+      fetch('/api/health', { cache: 'no-store', credentials: 'same-origin' }).catch(() => {});
+    };
+    warmUp();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        warmUp();
       }
     };
-    document.addEventListener('mousedown', handleOutsideClick);
-    return () => document.removeEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
   const activeProfile = profiles.find((p) => p.id === activeProfileId) ?? null;
-  const activeProfileDisplay = activeProfile?.name ?? previewProfileName ?? '尚未保存资产';
 
   const currentModelShortLabel = (() => {
+    if (modelSelection.provider === 'external') {
+      const connPrefix = modelSelection.connectionName?.trim() || '外部';
+      const extModel =
+        modelSelection.modelId.trim() || providerStatus?.external.defaultModel || '默认模型';
+      return `${connPrefix} · ${extModel}`;
+    }
     const preset = MODEL_PRESETS.find((p) => p.id === modelSelection.modelId);
     if (preset) return preset.shortLabel;
     return modelSelection.modelId;
   })();
 
-  const handleApplyCustomModel = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = customModelDraft.trim();
-    if (!trimmed) return;
-    setModelSelection({ mode: 'custom', modelId: trimmed });
-    setModelMenuOpen(false);
-  };
-
-  // Global profile CRUD handlers synced across all 3 workspaces
+  // Global profile CRUD handlers synced across all workspaces
   const handleSaveProfile = (profile: StyleProfile) => {
     const updatedList = saveProfile(profile);
     setProfiles(updatedList);
@@ -143,6 +203,14 @@ export default function App() {
     setProfiles(updatedList);
     setActiveProfileId(profile.id);
     setActiveTab('studio');
+  };
+
+  const handleSaveAndOpenMixer = (profile: StyleProfile) => {
+    const updatedList = saveProfile(profile);
+    setProfiles(updatedList);
+    setActiveProfileId(profile.id);
+    setMixerProfileToLoad(profile);
+    setActiveTab('mixer');
   };
 
   const handleSelectTargetFromLibrary = (id: string) => {
@@ -206,155 +274,142 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#FAF8F5] text-[#1C1917] flex flex-col">
-      {/* Top Editorial Navigation Bar (Single-Row 3-Zone Layout) */}
-      <header className="sticky top-0 z-30 bg-[#FAF8F5]/95 backdrop-blur-sm border-b border-[#E7E5E4]">
-        <div className="max-w-[1440px] mx-auto px-6 h-16 flex items-center justify-between gap-6">
-          {/* Zone 1: Brand Wordmark */}
+    <div className="min-h-screen bg-[#F8F6F2] text-[#1C1917] flex flex-col">
+      {/* Top Editorial Navigation Bar (Strict 3-Zone Contract) */}
+      <header className="sticky top-0 z-30 bg-[#F8F6F2]/95 backdrop-blur-sm border-b border-[#E6E2DC]">
+        <div className="max-w-[1440px] mx-auto px-6 h-14 flex items-center justify-between gap-8">
+          {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
             onClick={() => setActiveTab('profiler')}
             className="flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <span className="w-7 h-7 rounded-[4px] bg-[#B42318] text-[#FAF8F5] font-serif font-bold text-sm flex items-center justify-center tracking-tight">
+            <span className="w-6 h-6 rounded-[4px] bg-[#B42318] text-[#F8F6F2] font-serif font-bold text-xs flex items-center justify-center">
               墨
             </span>
-            <span className="font-serif font-semibold text-lg tracking-tight text-[#1C1917]">
-              墨纹 <span className="font-sans text-xs font-medium text-[#78716C] ml-0.5">MoWen</span>
+            <span className="font-serif font-semibold text-base tracking-tight text-[#1C1917]">
+              墨纹
             </span>
           </button>
 
-          {/* Zone 2: Four Workspace Navigation Tabs */}
+          {/* Zone 2: 4-Step Linear Creative Workflow Navigation */}
           <nav
             aria-label="主工作区导航"
             className="flex items-center gap-7 h-full overflow-x-auto"
           >
             <NavTabButton
               active={activeTab === 'profiler'}
-              label="文风提炼工坊"
+              step="01"
+              label="文风提炼"
               onClick={() => setActiveTab('profiler')}
             />
             <NavTabButton
               active={activeTab === 'mixer'}
-              label="Prompt 调音台"
+              step="02"
+              label="文风调音"
               onClick={() => setActiveTab('mixer')}
             />
             <NavTabButton
               active={activeTab === 'studio'}
-              label="受控仿写工作台"
+              step="03"
+              label="章节仿写"
               onClick={() => setActiveTab('studio')}
             />
             <NavTabButton
               active={activeTab === 'library'}
-              label={`文风资产库 (${profiles.length})`}
+              step="04"
+              label={`资产库 (${profiles.length})`}
               onClick={() => setActiveTab('library')}
             />
           </nav>
 
-          {/* Zone 3: Active Asset & Customizable Model Selector */}
-          <div className="flex items-center gap-4 shrink-0">
+          {/* Zone 3: Single Primary Global Model Connection Trigger */}
+          <div className="shrink-0">
             <button
               type="button"
-              onClick={() => setActiveTab('library')}
-              className="hidden lg:flex items-center gap-1.5 text-xs text-[#57534E] hover:text-[#1C1917] max-w-[200px] cursor-pointer transition-colors"
-              title={`当前激活资产：${activeProfileDisplay}（点击前往资产库切换）`}
+              onClick={() => setModelModalOpen(true)}
+              className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium bg-white border rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                modelSelection.provider === 'external'
+                  ? 'text-[#1E3A5F] border-[#1E3A5F]/40 hover:border-[#1E3A5F]'
+                  : 'text-[#1C1917] border-[#E6E2DC] hover:border-[#D6D1C9]'
+              }`}
+              aria-haspopup="dialog"
             >
-              <span className="text-[#A8A29E] shrink-0">当前资产</span>
-              <span aria-hidden="true" className="text-[#D6D3D1]">
-                /
-              </span>
-              <span className="font-medium text-[#1C1917] truncate">
-                {activeProfileDisplay}
-              </span>
-            </button>
-
-            <div className="relative" ref={menuRef}>
-              <button
-                type="button"
-                onClick={() => setModelMenuOpen((prev) => !prev)}
-                className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-white border border-[#E7E5E4] hover:border-[#D6D3D1] rounded-md transition-colors cursor-pointer whitespace-nowrap"
-                aria-expanded={modelMenuOpen}
-                aria-haspopup="menu"
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5 text-[#1E3A5F]" />
-                <span className="max-w-[120px] truncate">{currentModelShortLabel}</span>
-                <ChevronDown className="w-3.5 h-3.5 text-[#78716C]" />
-              </button>
-
-              {modelMenuOpen && (
-                <div className="absolute right-0 mt-2 w-80 bg-white border border-[#E7E5E4] rounded-lg shadow-md p-3.5 z-50 space-y-3">
-                  <div className="pb-2 border-b border-[#F0EEEB]">
-                    <p className="text-xs font-semibold text-[#1C1917]">全局生成模型配置</p>
-                    <p className="text-[11px] text-[#78716C] mt-0.5">
-                      默认使用 Flash Lite（高额度），可切换 Hydrogen 精写或自定义模型 ID
-                    </p>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    {MODEL_PRESETS.map((preset) => {
-                      const isSelected = modelSelection.modelId === preset.id;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          onClick={() => {
-                            setModelSelection({ mode: preset.mode, modelId: preset.id });
-                            setModelMenuOpen(false);
-                          }}
-                          className={`w-full text-left px-3 py-2 rounded-md border transition-colors cursor-pointer ${
-                            isSelected
-                              ? 'border-[#B42318] bg-[#B42318]/5'
-                              : 'border-transparent hover:bg-[#FAF8F5]'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-medium text-[#1C1917]">
-                              {preset.label}
-                            </span>
-                            {isSelected && <Check className="w-3.5 h-3.5 text-[#B42318]" />}
-                          </div>
-                          <p className="text-[11px] text-[#78716C] mt-0.5 leading-snug">
-                            {preset.description}
-                          </p>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <form
-                    onSubmit={handleApplyCustomModel}
-                    className="pt-2 border-t border-[#F0EEEB] space-y-2"
-                  >
-                    <label
-                      htmlFor="custom-model-input"
-                      className="block text-[11px] font-medium text-[#57534E]"
-                    >
-                      自定义模型 ID
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="custom-model-input"
-                        type="text"
-                        value={customModelDraft}
-                        onChange={(e) => setCustomModelDraft(e.target.value)}
-                        placeholder="例：gemini-3.1-flash-lite"
-                        className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-[#FAF8F5] border border-[#E7E5E4] rounded-md text-[#1C1917] placeholder:text-[#A8A29E] focus:outline-none focus:border-[#B42318]"
-                      />
-                      <button
-                        type="submit"
-                        disabled={!customModelDraft.trim()}
-                        className="px-3 py-1.5 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] disabled:bg-[#D6D3D1] rounded-md transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        应用
-                      </button>
-                    </div>
-                  </form>
-                </div>
+              {modelSelection.provider === 'external' ? (
+                <Globe className="w-3.5 h-3.5 text-[#1E3A5F] shrink-0" />
+              ) : (
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#1E3A5F] shrink-0" />
               )}
-            </div>
+              <span className="max-w-[180px] truncate">{currentModelShortLabel}</span>
+              <ChevronDown className="w-3.5 h-3.5 text-[#78716C] shrink-0" />
+            </button>
           </div>
         </div>
       </header>
+
+      {/* Unified Non-Sticky Studio Context Strip (Active Standard Style + Global Baseline) */}
+      <div className="border-b border-[#E6E2DC] bg-white/70">
+        <div className="max-w-[1440px] mx-auto px-6 py-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            <span className="text-[#78716C] shrink-0">当前标准文风</span>
+            {profiles.length > 0 ? (
+              <select
+                aria-label="切换当前标准文风"
+                value={activeProfile?.id ?? ''}
+                onChange={(e) => setActiveProfileId(e.target.value)}
+                className="px-2.5 py-1 text-xs font-medium text-[#1C1917] bg-[#F8F6F2] border border-[#E6E2DC] rounded-md focus:outline-none focus:border-[#B42318] max-w-[240px] cursor-pointer"
+              >
+                {profiles.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="text-[#57534E] font-medium">
+                {previewProfileName ? `${previewProfileName}（未保存）` : '尚未保存文风资产'}
+              </span>
+            )}
+            {activeProfile && activeTab !== 'mixer' && (
+              <button
+                type="button"
+                onClick={() => handleOpenInMixer(activeProfile)}
+                className="text-[#57534E] hover:text-[#1C1917] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                调音微调
+              </button>
+            )}
+            {activeProfile && activeTab !== 'studio' && (
+              <>
+                <span aria-hidden="true" className="text-[#D6D1C9]">
+                  ·
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('studio')}
+                  className="text-[#B42318] hover:underline font-medium cursor-pointer whitespace-nowrap"
+                >
+                  用它去仿写
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-[#57534E]">
+            <span className="truncate max-w-[220px]">
+              对比基准：<strong className="font-medium text-[#1C1917]">{activeBaselineName}</strong>
+            </span>
+            <button
+              type="button"
+              onClick={() => setBaselineModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-[#1E3A5F] bg-[#F8F6F2] hover:bg-[#F3EFE9] border border-[#E6E2DC] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Database className="w-3.5 h-3.5" />
+              基准与词表校准
+            </button>
+          </div>
+        </div>
+      </div>
 
       {/* Main Content Area */}
       <main className="flex-1">
@@ -366,6 +421,7 @@ export default function App() {
             onOpenBaselineModal={() => setBaselineModalOpen(true)}
             onClearEditingProfile={() => setEditingProfile(null)}
             onSaveProfile={handleSaveProfile}
+            onSaveAndOpenMixer={handleSaveAndOpenMixer}
             onSetActiveAndGoStudio={handleSetActiveAndGoStudio}
             onLocalProfilePreview={(name) => setPreviewProfileName(name)}
           />
@@ -423,25 +479,44 @@ export default function App() {
         onClose={() => setBaselineModalOpen(false)}
         onBaselineChanged={handleBaselineChanged}
       />
+
+      <ModelConnectionModal
+        isOpen={modelModalOpen}
+        modelSelection={modelSelection}
+        connections={externalConnections}
+        providerStatus={providerStatus}
+        onClose={() => setModelModalOpen(false)}
+        onSelectModel={(selection) => setModelSelection(selection)}
+        onConnectionsChange={(nextList) => setExternalConnections(nextList)}
+        onRefreshProviderStatus={refreshProviderStatus}
+      />
     </div>
   );
 }
 
 interface NavTabButtonProps {
   active: boolean;
+  step: string;
   label: string;
   onClick: () => void;
 }
 
-const NavTabButton: React.FC<NavTabButtonProps> = ({ active, label, onClick }) => (
+const NavTabButton: React.FC<NavTabButtonProps> = ({ active, step, label, onClick }) => (
   <button
     type="button"
     onClick={onClick}
-    className={`relative h-full inline-flex items-center text-sm font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+    className={`relative h-full inline-flex items-center gap-1.5 text-sm font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
       active ? 'text-[#1C1917]' : 'text-[#78716C] hover:text-[#1C1917]'
     }`}
   >
-    {label}
+    <span
+      className={`text-[11px] font-mono tabular-figure ${
+        active ? 'text-[#B42318]' : 'text-[#A8A29E]'
+      }`}
+    >
+      {step}
+    </span>
+    <span>{label}</span>
     {active && (
       <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#B42318]" aria-hidden="true" />
     )}

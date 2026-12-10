@@ -505,36 +505,26 @@ export const PromptMixerView: React.FC<PromptMixerViewProps> = ({
     customDirectives.length;
 
   return (
-    <div className="max-w-[1440px] mx-auto px-6 py-7 space-y-6">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-6 border-b border-[#E7E5E4]">
-        <div>
-          <p className="text-xs font-medium tracking-wider text-[#78716C] mb-1.5">
-            工作区二 · 自主维度调音与修辞积木工坊 · 参考基准：{activeBaselineName}
-          </p>
-          <h1 className="text-2xl font-serif font-semibold text-[#1C1917] tracking-tight">
-            Prompt 调音台
+    <div className="max-w-[1440px] mx-auto px-6 py-6 space-y-5">
+      {/* Compact Editorial Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-5 border-b border-[#E6E2DC]">
+        <div className="flex flex-wrap items-baseline gap-3">
+          <h1 className="text-xl font-serif font-semibold text-[#1C1917] tracking-tight">
+            文风调音台
           </h1>
+          <p className="text-xs text-[#78716C]">
+            微调 14 维定量参数、拼接修辞积木与去 AI 护栏，定型为可复用的标准文风资产
+          </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            onClick={onOpenBaselineModal}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1E3A5F] bg-white hover:bg-[#FAF8F5] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Database className="w-3.5 h-3.5" />
-            基准与词表设置
-          </button>
-          <button
-            type="button"
-            onClick={handleResetNeutral}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#57534E] bg-white hover:bg-[#FAF8F5] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            重置中性基准
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={handleResetNeutral}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#57534E] bg-white hover:bg-[#F8F6F2] border border-[#E6E2DC] rounded-md transition-colors cursor-pointer whitespace-nowrap self-start sm:self-auto"
+        >
+          <RotateCcw className="w-3.5 h-3.5" />
+          重置中性基准
+        </button>
       </div>
 
       {/* Quick Starter Strip: Load from Library OR One-Click Literary Recipes */}

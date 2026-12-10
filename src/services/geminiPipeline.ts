@@ -1,5 +1,11 @@
 import { BASELINE_KEYS, CHINESE_LITERARY_BASELINE } from '../config/baseline';
-import { FAST_MODEL, PRO_MODEL } from '../config/models';
+import {
+  FAST_MODEL,
+  PRO_MODEL,
+  type ExternalRequestConfig,
+  type ModelProvider,
+  type ProviderStatusResponse,
+} from '../config/models';
 import { retrieveExemplars } from '../engine/exemplarRetriever';
 import { compileStylePrompt } from '../engine/promptCompiler';
 import {
@@ -22,6 +28,8 @@ import type {
   StyleProfile,
 } from '../types/stylometry';
 
+export type LongTextMode = 'single-pass' | 'windowed';
+
 export interface MapChunkResult {
   sceneType: SceneType;
   rhythmNotes: string[];
@@ -37,6 +45,8 @@ export interface BuildProfileParams {
   authorHint?: string;
   rawText: string;
   sourceDocNames: string[];
+  provider?: ModelProvider;
+  externalConfig?: ExternalRequestConfig;
   useProModel: boolean;
   modelId?: string;
   signal?: AbortSignal;
@@ -45,10 +55,12 @@ export interface BuildProfileParams {
 
 class HttpRequestError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  nonRetryable: boolean;
+  constructor(message: string, status: number, nonRetryable = false) {
     super(message);
     this.name = 'HttpRequestError';
     this.status = status;
+    this.nonRetryable = nonRetryable;
   }
 }
 
@@ -83,7 +95,7 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 
 /**
  * Exponential backoff retry helper (up to 2 retries by default).
- * Does not retry aborted tasks or non-transient 400/401/403/404 client errors.
+ * Does not retry aborted tasks, non-retryable session errors, or 4xx client errors (except 429).
  */
 export async function callWithRetry<T>(
   fn: () => Promise<T>,
@@ -106,7 +118,10 @@ export async function callWithRetry<T>(
       if (isAbortError(err)) {
         throw err;
       }
-      if (err instanceof HttpRequestError && err.status >= 400 && err.status < 500 && err.status !== 429) {
+      if (
+        err instanceof HttpRequestError &&
+        (err.nonRetryable || (err.status >= 400 && err.status < 500 && err.status !== 429))
+      ) {
         throw err;
       }
       if (attempt < maxRetries) {
@@ -119,14 +134,47 @@ export async function callWithRetry<T>(
   throw lastError;
 }
 
+async function pingBackendHealth(signal?: AbortSignal): Promise<boolean> {
+  try {
+    const res = await fetch('/api/health', {
+      method: 'GET',
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal,
+    });
+    if (!res.ok) return false;
+    const text = await res.text();
+    const json = JSON.parse(text) as { ok?: boolean };
+    return Boolean(json?.ok);
+  } catch {
+    return false;
+  }
+}
+
+async function waitForServerWarmup(
+  signal?: AbortSignal,
+  maxAttempts = 12,
+  intervalMs = 1500,
+): Promise<boolean> {
+  for (let i = 0; i < maxAttempts; i++) {
+    await sleepWithAbort(intervalMs, signal);
+    const healthy = await pingBackendHealth(signal);
+    if (healthy) return true;
+  }
+  return false;
+}
+
 async function postJson<T>(
   url: string,
   payload: unknown,
   signal?: AbortSignal,
+  hasRetriedColdStart = false,
 ): Promise<T> {
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    cache: 'no-store',
     body: JSON.stringify(payload),
     signal,
   });
@@ -137,15 +185,59 @@ async function postJson<T>(
   try {
     parsed = JSON.parse(text) as { data?: T; error?: string };
   } catch {
+    const looksHtml =
+      contentType.includes('text/html') || /^\s*<!doctype\s+html|^\s*<html/i.test(text);
+
+    if (looksHtml) {
+      const looksLikeOwnSpa = text.includes('id="root"') && text.includes('墨纹');
+      if (looksLikeOwnSpa) {
+        throw new HttpRequestError(
+          '当前页面未连接后端接口（返回了前端主页 HTML）。若你在本地或外部环境运行，请使用 npm run dev 或 node server.ts 启动，勿用纯静态托管。',
+          502,
+          true,
+        );
+      }
+
+      const titleMatch = text.match(/<title[^>]*>([^<]{1,60})<\/title>/i);
+      const htmlTitle = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
+      const isServerStarting =
+        /starting\s+server|warming\s+up|booting|waking/i.test(htmlTitle) ||
+        /starting\s+server/i.test(text);
+
+      // Container is waking up from idle sleep: poll /api/health until booted, then replay seamlessly
+      if (!hasRetriedColdStart) {
+        const wokeUp = await waitForServerWarmup(
+          signal,
+          isServerStarting ? 12 : 2,
+          isServerStarting ? 1500 : 1000,
+        );
+        if (wokeUp) {
+          return postJson<T>(url, payload, signal, true);
+        }
+      }
+
+      if (isServerStarting) {
+        throw new HttpRequestError(
+          '后端容器正在从休眠冷启动中（Starting Server...），尚未完全就绪。请等待 5~10 秒后直接再点一次即可（无需刷新页面）。',
+          503,
+          false,
+        );
+      }
+
+      const diagHint = htmlTitle ? `（拦截页：${htmlTitle}）` : '';
+      throw new HttpRequestError(
+        `预览框请求被外层网关拦截${diagHint}，常见原因是浏览器拦截了嵌入框的第三方 Cookie 或会话未续期。请点击预览区右上角「在新标签页打开（Open in new tab）」独立访问，或刷新整个 AI Studio 页面。`,
+        401,
+        true,
+      );
+    }
+
     if (!res.ok) {
       throw new HttpRequestError(`接口请求失败 (${res.status})`, res.status);
     }
-    const looksHtml =
-      contentType.includes('text/html') || /^\s*<!doctype\s+html|^\s*<html/i.test(text);
+
     throw new HttpRequestError(
-      looksHtml
-        ? '预览页会话已过期或服务刚从休眠恢复（返回了网页而非数据），请刷新整个预览页面后重试。'
-        : '接口返回了非 JSON 内容（可能后端服务正在重启），请刷新页面后重试。',
+      '接口返回了非 JSON 内容（可能后端服务正在重启），请稍候重试。',
       502,
     );
   }
@@ -161,6 +253,44 @@ async function postJson<T>(
     throw new Error(parsed?.error || '服务端未返回有效的数据负载，请稍后重试。');
   }
   return parsed.data;
+}
+
+export async function fetchProviderStatus(): Promise<ProviderStatusResponse> {
+  const res = await fetch('/api/providers', {
+    method: 'GET',
+    cache: 'no-store',
+    credentials: 'same-origin',
+  });
+  const text = await res.text();
+  let parsed: { data?: ProviderStatusResponse; error?: string } | null = null;
+  try {
+    parsed = JSON.parse(text) as { data?: ProviderStatusResponse; error?: string };
+  } catch {
+    throw new Error('暂无法获取服务端模型接口状态，请稍后重试。');
+  }
+  if (!res.ok || !parsed?.data) {
+    throw new Error(parsed?.error || '获取服务端模型接口状态失败。');
+  }
+  return parsed.data;
+}
+
+export async function fetchExternalModels(
+  externalConfig: ExternalRequestConfig,
+): Promise<{ models: string[]; endpointUsed: string }> {
+  return postJson<{ models: string[]; endpointUsed: string }>('/api/providers/models', externalConfig);
+}
+
+export async function testExternalProvider(params: {
+  modelId?: string;
+  externalConfig?: ExternalRequestConfig;
+}): Promise<{ ok: boolean; modelUsed: string; reply: string; latencyMs?: number }> {
+  return postJson<{ ok: boolean; modelUsed: string; reply: string; latencyMs?: number }>(
+    '/api/providers/test',
+    {
+      modelId: params.modelId?.trim() || '',
+      externalConfig: params.externalConfig,
+    },
+  );
 }
 
 function buildQuantitativeSummaryText(metrics: QuantitativeMetrics): string {
@@ -326,6 +456,8 @@ export async function buildStyleProfileFromText(
     authorHint,
     rawText,
     sourceDocNames,
+    provider = 'builtin',
+    externalConfig,
     useProModel,
     modelId,
     signal,
@@ -365,6 +497,7 @@ export async function buildStyleProfileFromText(
   const totalSamples = sampledChunks.length;
   let completedCount = 0;
   let failedCount = 0;
+  const mapModel = provider === 'external' ? modelId?.trim() || '' : FAST_MODEL;
 
   onProgress(
     'Map 并发提炼',
@@ -384,7 +517,9 @@ export async function buildStyleProfileFromText(
               chunkText,
               chunkIndex: idx,
               totalChunks: totalSamples,
-              modelId: FAST_MODEL,
+              provider,
+              externalConfig,
+              modelId: mapModel,
             },
             signal,
           ),
@@ -448,11 +583,14 @@ export async function buildStyleProfileFromText(
     throw new DOMException('任务已中止', 'AbortError');
   }
 
-  const reduceModel = modelId?.trim() || (useProModel ? PRO_MODEL : FAST_MODEL);
+  const reduceModel =
+    provider === 'external'
+      ? modelId?.trim() || ''
+      : modelId?.trim() || (useProModel ? PRO_MODEL : FAST_MODEL);
   onProgress(
     'Reduce 规则合成',
     82,
-    `正在调用 ${reduceModel} 综合定量 Z-score 与局部观察，编译全局质性写作法则……`,
+    `正在调用 ${reduceModel || '外部默认模型'} 综合定量 Z-score 与局部观察，编译全局质性写作法则……`,
   );
 
   const zScoreSummary = buildQuantitativeSummaryText(quantitative);
@@ -475,6 +613,8 @@ export async function buildStyleProfileFromText(
           authorHint: authorHint?.trim() || undefined,
           zScoreSummary,
           mapObservations: compactObservations,
+          provider,
+          externalConfig,
           useProModel,
           modelId: reduceModel,
         },
@@ -535,6 +675,9 @@ export interface GenerateStyledTextParams {
   profile: StyleProfile;
   sourceText: string;
   intensity: StyleIntensity;
+  provider?: ModelProvider;
+  externalConfig?: ExternalRequestConfig;
+  longTextMode?: LongTextMode;
   useProModel: boolean;
   modelId?: string;
   signal?: AbortSignal;
@@ -622,19 +765,37 @@ function stripOuterCommentary(raw: string): string {
 }
 
 /**
- * Controlled literary style transfer supporting single-pass (<= 1200 chars)
- * and sliding-window paragraph continuation (> 1200 chars with 180-char context bridge).
+ * Controlled literary style transfer supporting single-pass chapters (up to 5,500 chars,
+ * ideal for ~4,000-char coherent generation) and paragraph-aware sliding windows (> 5,500 chars
+ * or explicit 'windowed' mode with 240-char context bridge).
  */
 export async function generateStyledText(
   params: GenerateStyledTextParams,
 ): Promise<GenerateStyledTextResult> {
-  const { profile, sourceText, intensity, useProModel, modelId, signal, onProgress } = params;
+  const {
+    profile,
+    sourceText,
+    intensity,
+    provider = 'builtin',
+    externalConfig,
+    longTextMode = 'single-pass',
+    useProModel,
+    modelId,
+    signal,
+    onProgress,
+  } = params;
   const trimmedSource = sourceText.trim();
   if (!trimmedSource) {
     throw new Error('请输入待仿写的源文本。');
   }
 
-  const targetModel = modelId?.trim() || (useProModel ? PRO_MODEL : FAST_MODEL);
+  const targetModel =
+    provider === 'external'
+      ? modelId?.trim() || ''
+      : modelId?.trim() || (useProModel ? PRO_MODEL : FAST_MODEL);
+  const modelLabel =
+    provider === 'external' ? `外部模型 ${targetModel || '(默认)'}` : targetModel;
+
   const { detectedScene, selected: usedExemplars } = retrieveExemplars(
     trimmedSource,
     profile.exemplars,
@@ -648,8 +809,12 @@ export async function generateStyledText(
     selectedExemplars: usedExemplars,
   });
 
-  if (trimmedSource.length <= 1200) {
-    onProgress?.(`正在调用 ${targetModel} 以意群为颗粒度生成初稿……`);
+  const shouldSinglePass = longTextMode === 'single-pass' && trimmedSource.length <= 5500;
+
+  if (shouldSinglePass) {
+    onProgress?.(
+      `正在调用 ${modelLabel} 整篇直出仿写（共 ${trimmedSource.replace(/\s+/g, '').length.toLocaleString()} 字，保持全章一气呵成）……`,
+    );
     const res = await callWithRetry(
       () =>
         postJson<{ outputText: string }>(
@@ -657,6 +822,8 @@ export async function generateStyledText(
           {
             systemInstruction: previewCompiled.systemInstruction,
             userPrompt: previewCompiled.userPrompt,
+            provider,
+            externalConfig,
             useProModel,
             modelId: targetModel,
           },
@@ -674,8 +841,8 @@ export async function generateStyledText(
     };
   }
 
-  // Long-text sliding window mode (> 1200 chars)
-  const windows = splitLongTextIntoWindows(trimmedSource, 600, 900);
+  // Long-text sliding window mode (generous 1,500-2,000 char natural-paragraph windows)
+  const windows = splitLongTextIntoWindows(trimmedSource, 1500, 2000);
   const rewrittenParts: string[] = [];
   let previousContext: string | undefined;
 
@@ -683,7 +850,9 @@ export async function generateStyledText(
     if (signal?.aborted) {
       throw new DOMException('任务已中止', 'AbortError');
     }
-    onProgress?.(`正在滑动窗口仿写第 ${i + 1}/${windows.length} 段（承接上文文气）……`);
+    onProgress?.(
+      `正在调用 ${modelLabel} 分段承接第 ${i + 1}/${windows.length} 段（保留上段 240 字文气）……`,
+    );
 
     const windowText = windows[i];
     const windowRetrieval = retrieveExemplars(windowText, profile.exemplars, 3);
@@ -703,6 +872,8 @@ export async function generateStyledText(
           {
             systemInstruction: compiled.systemInstruction,
             userPrompt: compiled.userPrompt,
+            provider,
+            externalConfig,
             useProModel,
             modelId: targetModel,
           },
@@ -713,7 +884,7 @@ export async function generateStyledText(
 
     const cleanedPart = stripOuterCommentary(res.outputText);
     rewrittenParts.push(cleanedPart);
-    previousContext = cleanedPart.slice(-180);
+    previousContext = cleanedPart.slice(-240);
   }
 
   return {
@@ -746,8 +917,78 @@ export interface EvaluateTransferParams {
   sourceText: string;
   generatedText: string;
   round: number;
+  provider?: ModelProvider;
+  externalConfig?: ExternalRequestConfig;
   modelId?: string;
   signal?: AbortSignal;
+}
+
+export interface LocalAuditSummary {
+  beforeDelta: number;
+  afterDelta: number;
+  deltaImprovementPct: number;
+  metricGaps: MetricGap[];
+  lexiconViolations: string[];
+}
+
+/**
+ * Instant, zero-API local stylometric audit (Burrows' Delta + 6 core metrics + avoid-lexicon caps).
+ */
+export function evaluateLocalAuditOnly(
+  profile: StyleProfile,
+  sourceText: string,
+  generatedText: string,
+): LocalAuditSummary {
+  const beforeMetrics = analyzeStylometry(sourceText);
+  const afterMetrics = analyzeStylometry(generatedText);
+
+  const beforeDelta = computeBurrowsDelta(beforeMetrics, profile.quantitative);
+  const afterDelta = computeBurrowsDelta(afterMetrics, profile.quantitative);
+  const deltaImprovementPct =
+    beforeDelta > 0.001
+      ? Math.round(((beforeDelta - afterDelta) / beforeDelta) * 1000) / 10
+      : 0;
+
+  const isShortText = sourceText.replace(/\s+/g, '').length < 200;
+  const warnLimit = isShortText ? 45 : 28;
+  const failLimit = isShortText ? 80 : 52;
+
+  const metricGaps: MetricGap[] = CORE_GAP_SPECS.map((spec) => {
+    const targetValue = spec.getVal(profile.quantitative);
+    const actualValue = spec.getVal(afterMetrics);
+    const denom = Math.max(Math.abs(targetValue), spec.floor);
+    const deviationPct = Math.round(((actualValue - targetValue) / denom) * 1000) / 10;
+    const absDev = Math.abs(deviationPct);
+    const status: MetricGap['status'] =
+      absDev <= warnLimit ? 'ok' : absDev <= failLimit ? 'warn' : 'fail';
+
+    return {
+      key: spec.key,
+      label: spec.label,
+      targetValue: Math.round(targetValue * 1000) / 1000,
+      actualValue: Math.round(actualValue * 1000) / 1000,
+      deviationPct,
+      status,
+    };
+  });
+
+  const lexiconAudits = evaluateCustomLexicons(generatedText);
+  const lexiconViolations: string[] = [];
+  for (const audit of lexiconAudits) {
+    if (!audit.exceededCap) continue;
+    const hitDetail = audit.matchedSamples.join('、');
+    lexiconViolations.push(
+      `触发「${audit.tracker.name}」超标（${audit.per1k}/千字 > 上限 ${audit.tracker.maxPer1k}/千字，命中：${hitDetail}）`,
+    );
+  }
+
+  return {
+    beforeDelta,
+    afterDelta,
+    deltaImprovementPct,
+    metricGaps,
+    lexiconViolations,
+  };
 }
 
 /**
@@ -756,7 +997,16 @@ export interface EvaluateTransferParams {
 export async function evaluateTransferQuality(
   params: EvaluateTransferParams,
 ): Promise<CritiqueReport> {
-  const { profile, sourceText, generatedText, round, modelId, signal } = params;
+  const {
+    profile,
+    sourceText,
+    generatedText,
+    round,
+    provider = 'builtin',
+    externalConfig,
+    modelId,
+    signal,
+  } = params;
 
   const beforeMetrics = analyzeStylometry(sourceText);
   const afterMetrics = analyzeStylometry(generatedText);
@@ -819,7 +1069,8 @@ export async function evaluateTransferQuality(
     .filter(Boolean)
     .join('\n');
 
-  const critiqueModel = modelId?.trim() || FAST_MODEL;
+  const critiqueModel =
+    provider === 'external' ? modelId?.trim() || '' : modelId?.trim() || FAST_MODEL;
   const effectiveAntiPatterns = [
     ...profile.qualitative.antiPatterns,
     ...(antiAdjectiveGuard
@@ -845,6 +1096,8 @@ export async function evaluateTransferQuality(
           sourceText,
           generatedText,
           metricSummary: metricSummaryLines,
+          provider,
+          externalConfig,
           modelId: critiqueModel,
         },
         signal,
@@ -901,6 +1154,8 @@ export interface RefineStyledTextParams {
   draftText: string;
   critique: CritiqueReport;
   intensity: StyleIntensity;
+  provider?: ModelProvider;
+  externalConfig?: ExternalRequestConfig;
   useProModel: boolean;
   modelId?: string;
   signal?: AbortSignal;
@@ -910,10 +1165,23 @@ export interface RefineStyledTextParams {
  * Targeted refinement pass driven by CriticReport metric gaps, anti-patterns, and feedback.
  */
 export async function refineStyledText(params: RefineStyledTextParams): Promise<string> {
-  const { profile, sourceText, draftText, critique, intensity, useProModel, modelId, signal } =
-    params;
+  const {
+    profile,
+    sourceText,
+    draftText,
+    critique,
+    intensity,
+    provider = 'builtin',
+    externalConfig,
+    useProModel,
+    modelId,
+    signal,
+  } = params;
 
-  const targetModel = modelId?.trim() || (useProModel ? PRO_MODEL : FAST_MODEL);
+  const targetModel =
+    provider === 'external'
+      ? modelId?.trim() || ''
+      : modelId?.trim() || (useProModel ? PRO_MODEL : FAST_MODEL);
 
   const failingGaps = critique.metricGaps.filter((g) => g.status !== 'ok');
   const gapInstructions =
@@ -968,6 +1236,8 @@ ${feedbackInstructions}
         {
           systemInstruction,
           userPrompt,
+          provider,
+          externalConfig,
           useProModel,
           modelId: targetModel,
         },
@@ -978,4 +1248,119 @@ ${feedbackInstructions}
 
   return stripOuterCommentary(res.outputText);
 }
+
+export interface HumanReviseParams {
+  profile: StyleProfile;
+  sourceText: string;
+  draftText: string;
+  humanFeedback: string;
+  includeLocalAudit?: boolean;
+  intensity: StyleIntensity;
+  provider?: ModelProvider;
+  externalConfig?: ExternalRequestConfig;
+  useProModel: boolean;
+  modelId?: string;
+  signal?: AbortSignal;
+  onProgress?: (msg: string) => void;
+}
+
+/**
+ * Second-pass revision directly driven by the writer's own revision comments
+ * (supports full ~4,000-5,500 char chapters in one coherent pass).
+ */
+export async function reviseWithHumanFeedback(params: HumanReviseParams): Promise<string> {
+  const {
+    profile,
+    sourceText,
+    draftText,
+    humanFeedback,
+    includeLocalAudit = true,
+    intensity,
+    provider = 'builtin',
+    externalConfig,
+    useProModel,
+    modelId,
+    signal,
+    onProgress,
+  } = params;
+
+  const trimmedFeedback = humanFeedback.trim();
+  if (!trimmedFeedback) {
+    throw new Error('请输入你的人工修正意见。');
+  }
+
+  const targetModel =
+    provider === 'external'
+      ? modelId?.trim() || ''
+      : modelId?.trim() || (useProModel ? PRO_MODEL : FAST_MODEL);
+  const modelLabel =
+    provider === 'external' ? `外部模型 ${targetModel || '(默认)'}` : targetModel;
+
+  const auditLines: string[] = [];
+  if (includeLocalAudit) {
+    const audit = evaluateLocalAuditOnly(profile, sourceText, draftText);
+    const failing = audit.metricGaps.filter((g) => g.status !== 'ok');
+    if (failing.length > 0) {
+      auditLines.push(
+        ...failing.map(
+          (g) =>
+            `- 指标偏差：${g.label}（目标 ${g.targetValue} vs 当前 ${g.actualValue}，偏差 ${g.deviationPct >= 0 ? '+' : ''}${g.deviationPct}%）`,
+        ),
+      );
+    }
+    if (audit.lexiconViolations.length > 0) {
+      auditLines.push(...audit.lexiconViolations.map((v) => `- 词表超标：${v}`));
+    }
+  }
+
+  const systemInstruction = `你是“墨纹 MoWen”资深文学改稿编辑。作者已审阅了上一轮仿写成稿，并给出了明确的人工修正意见。
+核心纪律：
+1. **人工修正意见为最高优先级**：必须逐条、彻底落实作者提出的每一项修改要求（包括指定段落的语气、节奏、人物口吻、删改词汇或收尾方式）。
+2. **维持目标标准文风**：继续恪守「${profile.name}」的文风总纲（${profile.qualitative.styleSummary || '保持目标文风质感'}）与去 AI 修饰腔原则（用精准动词与具体名词白描，忌堆砌空洞形容词）。
+3. **局部手术，不毁好段**：除人工意见指出的问题及明显败笔外，保留上一轮成稿中写得自然传神的句段，不要无故重写整篇骨架。
+4. **事实忠实**：不遗漏、不篡改源文本的关键事件与逻辑因果（除非人工意见明确要求调整）。
+5. **纯净输出**：仅输出修订后的完整中文文学正文，严禁输出任何解释、修改说明、标题或 Markdown 标记。`;
+
+  const auditBlock =
+    auditLines.length > 0
+      ? `\n【附：本地定量与禁止词表体检参考（请顺带修正）】：\n${auditLines.join('\n')}\n`
+      : '';
+
+  const intensityLabel =
+    intensity === 'light' ? '轻度润色' : intensity === 'deep' ? '深度仿写' : '标准迁移';
+
+  const userPrompt = `【目标文风】：${profile.name}（强度：${intensityLabel}）
+【源文本（事件事实参考）】：
+${sourceText.trim()}
+
+【当前待修订成稿（全文）】：
+${draftText.trim()}
+
+【作者人工修正意见（最高优先级，必须逐条落实）】：
+${trimmedFeedback}
+${auditBlock}
+请直接输出落实全部人工修正意见后的完整修订正文：`;
+
+  onProgress?.(`正在调用 ${modelLabel} 按你的人工意见执行二次修正……`);
+
+  const res = await callWithRetry(
+    () =>
+      postJson<{ outputText: string }>(
+        '/api/gemini/refine',
+        {
+          systemInstruction,
+          userPrompt,
+          provider,
+          externalConfig,
+          useProModel,
+          modelId: targetModel,
+        },
+        signal,
+      ),
+    { maxRetries: 2, signal },
+  );
+
+  return stripOuterCommentary(res.outputText);
+}
+
 
