@@ -7,21 +7,28 @@ export interface BaselineEntry {
   unit?: string;
 }
 
+export const BUILTIN_BASELINE_META = {
+  name: '中文现当代文学实测基准（586.8万字）',
+  description: '基于 2,027 个样本块（共 5,868,014 字真实中文现当代文学语料）统计生成的 14 维默认参考基准。',
+  corpusSizeChars: 5868014,
+  updatedAt: '2026-12-11T04:48:10.711Z',
+} as const;
+
 export const CHINESE_LITERARY_BASELINE: Record<BaselineMetricKey, BaselineEntry> = {
-  sentenceLenMean: { mean: 24.0, std: 7.5, label: '整句平均字数', unit: '字' },
-  sentenceLenStd: { mean: 14.0, std: 5.0, label: '句长波动方差', unit: '字' },
-  clauseLenMean: { mean: 9.5, std: 2.5, label: '意合分句长度', unit: '字' },
-  mattr: { mean: 0.72, std: 0.06, label: '词汇丰富度(MATTR)' },
-  dialogueRatio: { mean: 0.25, std: 0.15, label: '对话篇幅占比', unit: '%' },
-  monosyllabicWordRatio: { mean: 0.42, std: 0.08, label: '单音节词比例', unit: '%' },
-  fourCharIdiomPer1k: { mean: 5.5, std: 3.5, label: '四字格密度(千字)', unit: '次/千字' },
-  archaicWordPer1k: { mean: 8.0, std: 7.0, label: '文言成分密度(千字)', unit: '次/千字' },
-  dashPer1k: { mean: 1.2, std: 1.5, label: '破折号密度(千字)', unit: '次/千字' },
-  ellipsisPer1k: { mean: 2.0, std: 2.0, label: '省略号密度(千字)', unit: '次/千字' },
-  exclamationPer1k: { mean: 3.5, std: 3.0, label: '感叹号密度(千字)', unit: '次/千字' },
-  questionPer1k: { mean: 3.0, std: 2.5, label: '问号密度(千字)', unit: '次/千字' },
-  dePer1k: { mean: 38.0, std: 12.0, label: '“的”字密度(千字)', unit: '次/千字' },
-  lePer1k: { mean: 20.0, std: 8.0, label: '“了”字密度(千字)', unit: '次/千字' },
+  sentenceLenMean: { mean: 28.6664, std: 7.0997, label: '整句平均字数', unit: '字' },
+  sentenceLenStd: { mean: 20.6617, std: 7.9541, label: '句长波动方差', unit: '字' },
+  clauseLenMean: { mean: 9.7984, std: 1.5684, label: '意合分句长度', unit: '字' },
+  mattr: { mean: 0.7634, std: 0.0338, label: '词汇丰富度(MATTR)' },
+  dialogueRatio: { mean: 0.3441, std: 0.2021, label: '对话篇幅占比', unit: '%' },
+  monosyllabicWordRatio: { mean: 0.4407, std: 0.0394, label: '单音节词比例', unit: '%' },
+  fourCharIdiomPer1k: { mean: 9.3499, std: 2.9807, label: '四字格密度(千字)', unit: '次/千字' },
+  archaicWordPer1k: { mean: 3.7811, std: 1.9119, label: '文言成分密度(千字)', unit: '次/千字' },
+  dashPer1k: { mean: 3.0549, std: 3.0426, label: '破折号密度(千字)', unit: '次/千字' },
+  ellipsisPer1k: { mean: 1.498, std: 2.7481, label: '省略号密度(千字)', unit: '次/千字' },
+  exclamationPer1k: { mean: 3.2503, std: 2.7435, label: '感叹号密度(千字)', unit: '次/千字' },
+  questionPer1k: { mean: 3.9609, std: 2.5804, label: '问号密度(千字)', unit: '次/千字' },
+  dePer1k: { mean: 30.8441, std: 5.7636, label: '“的”字密度(千字)', unit: '次/千字' },
+  lePer1k: { mean: 15.1241, std: 3.8443, label: '“了”字密度(千字)', unit: '次/千字' },
 };
 
 export const BASELINE_KEYS = Object.keys(CHINESE_LITERARY_BASELINE) as BaselineMetricKey[];

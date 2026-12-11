@@ -25,9 +25,28 @@ export interface MetricsConfig {
 }
 
 export const DEFAULT_AI_MODIFIER_WORDS: string[] = [
+  // 由 89.9 万字 AI 样本 vs 586.8 万字人类文学实测对比挖掘（已剔除小说人名与场景专词）
+  '滚烫',
+  '彻底',
+  '死死',
+  '眼底',
+  '瞬间',
+  '剧烈',
+  '近乎',
   '微微',
-  '缓缓',
+  '温热',
+  '指尖',
+  '极轻',
+  '骤然',
+  '猛地',
+  '掌心',
   '轻轻',
+  '重重',
+  '嗓音',
+  '边缘',
+  '像是',
+  // 常见中文 AI 散文腔与过度修饰套话
+  '缓缓',
   '深深',
   '静静',
   '默默',
@@ -85,12 +104,13 @@ export function createDefaultMetricsConfig(): MetricsConfig {
     customLexicons: [
       {
         id: 'builtin-ai-modifiers',
-        name: 'AI 修饰/副词腔严控词表',
-        description: '预置常见中文 AI 散文腔高频修饰词，支持替换为 Colab 正反语料对比生成的真实黑名单。',
+        name: 'AI 修饰腔与高频套话黑名单（实测版）',
+        description:
+          '结合 89.9 万字 AI 样本与 586.8 万字人类文学对比实测（剔除专有名词后）及常见中文 AI 散文腔汇总的 38 个严控高频词。',
         mode: 'avoid',
         enabled: true,
         words: [...DEFAULT_AI_MODIFIER_WORDS],
-        maxPer1k: 4,
+        maxPer1k: 3.5,
       },
       {
         id: 'builtin-di-adverbial',
@@ -132,7 +152,7 @@ export function getMetricsConfig(): MetricsConfig {
       }
     }
 
-    const customLexicons: CustomLexiconTracker[] = Array.isArray(parsed.customLexicons)
+    const rawLexicons: CustomLexiconTracker[] = Array.isArray(parsed.customLexicons)
       ? parsed.customLexicons
           .filter(
             (t): t is CustomLexiconTracker =>
@@ -165,7 +185,24 @@ export function getMetricsConfig(): MetricsConfig {
           }))
       : fallback.customLexicons;
 
-    return {
+    // Seamlessly upgrade untouched legacy 21-word starter blacklist to the integrated 38-word empirical version
+    let upgradedLegacy = false;
+    const customLexicons = rawLexicons.map((t) => {
+      if (
+        t.id === 'builtin-ai-modifiers' &&
+        t.name === 'AI 修饰/副词腔严控词表' &&
+        t.words.length === 21
+      ) {
+        upgradedLegacy = true;
+        return {
+          ...fallback.customLexicons[0],
+          enabled: t.enabled,
+        };
+      }
+      return t;
+    });
+
+    const resolved: MetricsConfig = {
       dimensionWeights,
       antiAdjectiveGuard:
         typeof parsed.antiAdjectiveGuard === 'boolean'
@@ -173,6 +210,12 @@ export function getMetricsConfig(): MetricsConfig {
           : fallback.antiAdjectiveGuard,
       customLexicons,
     };
+
+    if (upgradedLegacy) {
+      saveMetricsConfig(resolved);
+    }
+
+    return resolved;
   } catch {
     return fallback;
   }

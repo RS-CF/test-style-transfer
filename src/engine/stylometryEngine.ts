@@ -787,3 +787,88 @@ export function stratifiedSampleChunksWithMeta(
       reason,
     }));
 }
+
+export interface LocalBaselineCalibrationResult {
+  metrics: Record<BaselineMetricKey, { mean: number; std: number }>;
+  chunkCount: number;
+  totalChars: number;
+}
+
+/**
+ * Compute a calibrated 14-dimension baseline (mean & std) locally in the browser
+ * from one or more uploaded Chinese literary corpus files, using the exact same
+ * metric formulas as analyzeStylometry.
+ */
+export function calibrateBaselineFromTexts(
+  texts: string[],
+  chunkSize = 3000,
+): LocalBaselineCalibrationResult {
+  const chunks: string[] = [];
+  for (const raw of texts) {
+    const trimmed = raw.trim();
+    if (trimmed.length < 500) continue;
+    if (trimmed.length <= chunkSize) {
+      chunks.push(trimmed);
+    } else {
+      for (let i = 0; i < trimmed.length; i += chunkSize) {
+        const piece = trimmed.slice(i, i + chunkSize);
+        if (piece.length >= 600) {
+          chunks.push(piece);
+        }
+      }
+    }
+  }
+
+  if (chunks.length < 2) {
+    throw new Error('有效样本块不足（至少需要 2 个 600 字以上的中文语料块才能统计均值与标准差）。');
+  }
+
+  const rows: Array<Record<BaselineMetricKey, number>> = [];
+  let totalChars = 0;
+
+  for (const ch of chunks) {
+    const m = analyzeStylometry(ch);
+    if (m.totalChars < 400) continue;
+    totalChars += m.totalChars;
+    rows.push({
+      sentenceLenMean: m.sentenceLenMean,
+      sentenceLenStd: m.sentenceLenStd,
+      clauseLenMean: m.clauseLenMean,
+      mattr: m.mattr,
+      dialogueRatio: m.dialogueRatio,
+      monosyllabicWordRatio: m.monosyllabicWordRatio,
+      fourCharIdiomPer1k: m.fourCharIdiomPer1k,
+      archaicWordPer1k: m.archaicWordPer1k,
+      dashPer1k: m.punctuationPer1k.dash,
+      ellipsisPer1k: m.punctuationPer1k.ellipsis,
+      exclamationPer1k: m.punctuationPer1k.exclamation,
+      questionPer1k: m.punctuationPer1k.question,
+      dePer1k: m.functionWordFreq['的'] ?? 0,
+      lePer1k: m.functionWordFreq['了'] ?? 0,
+    });
+  }
+
+  if (rows.length < 2) {
+    throw new Error('清洗后有效样本块不足 2 块，请提供更多中文正文档案。');
+  }
+
+  const metrics = {} as Record<BaselineMetricKey, { mean: number; std: number }>;
+  for (const key of BASELINE_KEYS) {
+    const vals = rows.map((r) => r[key]);
+    const mean = vals.reduce((acc, v) => acc + v, 0) / vals.length;
+    const variance =
+      vals.reduce((acc, v) => acc + (v - mean) ** 2, 0) / vals.length;
+    const std = Math.max(Math.sqrt(variance), 0.0001);
+    metrics[key] = {
+      mean: roundTo(mean, 4),
+      std: roundTo(std, 4),
+    };
+  }
+
+  return {
+    metrics,
+    chunkCount: rows.length,
+    totalChars,
+  };
+}
+

@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   Database,
   Download,
+  FileText,
+  Loader2,
   Pencil,
   Plus,
   RotateCcw,
@@ -30,6 +32,7 @@ import {
   type CustomBaselineMetric,
 } from '../services/baselineService';
 import {
+  calibrateBaselineFromTexts,
   mineNegativeStyleCandidates,
   type NegativeStyleCandidate,
 } from '../engine/stylometryEngine';
@@ -135,7 +138,10 @@ export const BaselineConfigModal: React.FC<BaselineConfigModalProps> = ({
   const [selectedMinedWords, setSelectedMinedWords] = useState<Set<string>>(new Set());
   const [minedTotalChars, setMinedTotalChars] = useState<number>(0);
 
+  const [calibratingCorpus, setCalibratingCorpus] = useState<boolean>(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const corpusCalibrateInputRef = useRef<HTMLInputElement | null>(null);
   const lexiconJsonInputRef = useRef<HTMLInputElement | null>(null);
   const negCorpusFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -232,6 +238,61 @@ export const BaselineConfigModal: React.FC<BaselineConfigModalProps> = ({
         type: 'error',
         text: err instanceof Error ? err.message : '导入基准文件失败。',
       });
+    }
+  };
+
+  const handleCalibrateFromCorpusFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    e.target.value = '';
+
+    setCalibratingCorpus(true);
+    setNotice(null);
+    try {
+      const texts: string[] = [];
+      for (const f of files) {
+        const buf = await f.arrayBuffer();
+        let decoded = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+        // Auto-fallback to GB18030 if UTF-8 decoding produced replacement glyphs
+        if (decoded.includes('\uFFFD')) {
+          try {
+            decoded = new TextDecoder('gb18030').decode(buf);
+          } catch {
+            // keep utf-8 fallback
+          }
+        }
+        if (decoded.trim()) texts.push(decoded);
+      }
+
+      const result = calibrateBaselineFromTexts(texts, 3000);
+      const wanChars = (result.totalChars / 10000).toFixed(1);
+      const saved = upsertBaselinePreset(
+        {
+          name: `本地语料实测基准（${wanChars}万字）`,
+          description: `在浏览器本地基于 ${files.length} 个语料文件、${result.chunkCount} 个样本块（共 ${result.totalChars.toLocaleString()} 字）实时测算生成。`,
+          corpusSizeChars: result.totalChars,
+          metrics: result.metrics,
+        },
+        true,
+      );
+      setIsEditing(false);
+      refreshPresets(saved.id);
+      onBaselineChanged(syncLibraryOnChange);
+      setNotice({
+        type: 'success',
+        text:
+          syncLibraryOnChange && savedProfileCount > 0
+            ? `已完成本地测算（${files.length} 个文件 / ${result.chunkCount} 块 / ${wanChars} 万字），设为默认基准并重算了资产库 ${savedProfileCount} 份画像。`
+            : `已完成本地测算（${files.length} 个文件 / ${result.chunkCount} 块 / ${wanChars} 万字），并已设为全局默认基准。`,
+      });
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : '本地测算基准失败，请检查所选语料文件。',
+      });
+    } finally {
+      setCalibratingCorpus(false);
     }
   };
 
@@ -654,6 +715,28 @@ export const BaselineConfigModal: React.FC<BaselineConfigModalProps> = ({
             <div className="px-6 py-3 bg-white border-b border-[#F0EEEB] flex flex-wrap items-center justify-between gap-3 shrink-0">
               <div className="flex flex-wrap items-center gap-2.5">
                 <input
+                  ref={corpusCalibrateInputRef}
+                  type="file"
+                  accept=".txt,.md,text/plain,text/markdown"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => void handleCalibrateFromCorpusFiles(e)}
+                />
+                <button
+                  type="button"
+                  disabled={calibratingCorpus}
+                  onClick={() => corpusCalibrateInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-[#B42318] hover:bg-[#912018] disabled:opacity-50 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {calibratingCorpus ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FileText className="w-3.5 h-3.5" />
+                  )}
+                  {calibratingCorpus ? '正在本地测算…' : '从本地语料测算基准 (.txt/.md)'}
+                </button>
+
+                <input
                   ref={fileInputRef}
                   type="file"
                   accept=".json,application/json"
@@ -666,7 +749,7 @@ export const BaselineConfigModal: React.FC<BaselineConfigModalProps> = ({
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-[#1E3A5F] hover:bg-[#162C49] rounded-md transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Upload className="w-3.5 h-3.5" />
-                  导入基准并设为默认 (.json)
+                  导入基准 JSON
                 </button>
 
                 <button
@@ -675,7 +758,7 @@ export const BaselineConfigModal: React.FC<BaselineConfigModalProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-[#FAF8F5] hover:bg-[#F0EEEB] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  新建自定义基准
+                  手动新建
                 </button>
 
                 <button
@@ -684,7 +767,7 @@ export const BaselineConfigModal: React.FC<BaselineConfigModalProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#57534E] hover:text-[#1C1917] bg-white hover:bg-[#FAF8F5] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  导出所选模板 (.json)
+                  导出所选 (.json)
                 </button>
               </div>
 

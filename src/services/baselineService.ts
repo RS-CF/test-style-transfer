@@ -1,5 +1,6 @@
 import {
   BASELINE_KEYS,
+  BUILTIN_BASELINE_META,
   CHINESE_LITERARY_BASELINE,
   type BaselineEntry,
 } from '../config/baseline';
@@ -40,9 +41,10 @@ function buildBuiltinPreset(): BaselinePresetRecord {
   return {
     id: BUILTIN_BASELINE_ID,
     isBuiltin: true,
-    name: '内置现代汉语默认基准',
-    description: '墨纹内置的通用现代汉语文学 14 维经验统计参考系。',
-    updatedAt: '2026-01-01T00:00:00.000Z',
+    name: BUILTIN_BASELINE_META.name,
+    description: BUILTIN_BASELINE_META.description,
+    corpusSizeChars: BUILTIN_BASELINE_META.corpusSizeChars,
+    updatedAt: BUILTIN_BASELINE_META.updatedAt,
     metrics,
   };
 }
